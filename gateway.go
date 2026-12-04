@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 	utils "github.com/yurika0211/luckyagent-tools/textutil"
 )
 
@@ -44,10 +45,8 @@ func (g *Gateway) ExecuteWithContext(name string, args map[string]any, userID st
 	if exec.UserID == "" {
 		exec.UserID = userID
 	}
-	if exec.Sandbox != nil {
-		if err := exec.Sandbox.ValidateToolArgs(g.canonicalToolName(name), args); err != nil {
-			return nil, err
-		}
+	if err := g.requireSandboxForShellTool(name, exec, args); err != nil {
+		return nil, err
 	}
 	result, execErr := g.registry.CallDetailedWithContext(name, args, exec)
 	duration := time.Since(start)
@@ -82,10 +81,8 @@ func (g *Gateway) ExecuteWithShellExecutionContext(name string, args map[string]
 	if exec.UserID == "" {
 		exec.UserID = userID
 	}
-	if exec.Sandbox != nil {
-		if err := exec.Sandbox.ValidateToolArgs(g.canonicalToolName(name), args); err != nil {
-			return nil, err
-		}
+	if err := g.requireSandboxForShellTool(name, exec, args); err != nil {
+		return nil, err
 	}
 	result, execErr := g.registry.CallDetailedWithShellExecutionContext(name, args, sc, exec)
 	duration := time.Since(start)
@@ -194,4 +191,20 @@ type ErrQuotaExceeded struct {
 
 func (e ErrQuotaExceeded) Error() string {
 	return fmt.Sprintf("quota exceeded for tool %s (user: %s): %s", e.Tool, e.UserID, e.Reason)
+}
+
+// requireSandboxForShellTool refuses a host-executing tool that arrived without
+// a snapshot. A nil snapshot used to fall through to buildShellCommand, so a
+// caller that lost its snapshot silently ran on the operator's host. Dev mode
+// still works: it arrives as an explicit dev snapshot built from a persisted,
+// authorised mode.
+func (g *Gateway) requireSandboxForShellTool(name string, exec ExecutionContext, args map[string]any) error {
+	canonical := g.canonicalToolName(name)
+	if exec.Sandbox == nil {
+		if canonical == "terminal" {
+			return fmt.Errorf("%w: tool %s needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized, canonical)
+		}
+		return nil
+	}
+	return exec.Sandbox.ValidateToolArgs(canonical, args)
 }

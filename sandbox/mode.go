@@ -45,12 +45,21 @@ func defaultCopyLimits() CopyLimits {
 
 func (m Mode) Valid() bool { return m == ModeDev || m == ModeIso || m == ModeWorkspaceWrite }
 
-func (m Mode) String() string {
-	if !m.Valid() {
-		return string(ModeDev)
-	}
-	return string(m)
-}
+// ModeUnknown is what the manager reports when it cannot prove which mode the
+// operator authorised. It is deliberately not valid: a caller that receives it
+// must refuse to run tools rather than guess. Before this existed, every
+// unreadable state file resolved to ModeDev, which meant a corrupt file
+// silently granted host execution.
+const ModeUnknown Mode = "unknown"
+
+// ErrModeNotAuthorized reports that the sandbox mode could not be established
+// from an authoritative source. Callers must fail closed: no host execution.
+var ErrModeNotAuthorized = errors.New("sandbox mode is not authorized")
+
+// String returns the stored value, including an unknown one. It used to report
+// "dev" for anything invalid, which hid exactly the failure this package now
+// rejects.
+func (m Mode) String() string { return string(m) }
 
 type persistedMode struct {
 	Mode      Mode      `json:"mode"`
@@ -83,17 +92,26 @@ func (m *Manager) Path() string {
 	return m.path
 }
 
+// Current returns the stored mode, or ModeUnknown when it cannot be
+// established. It never substitutes ModeDev: an unreadable, malformed, or
+// missing state file is not an authorisation to touch the host.
 func (m *Manager) Current() Mode {
+	mode, err := m.CurrentMode()
+	if err != nil {
+		return ModeUnknown
+	}
+	return mode
+}
+
+// CurrentMode is Current with the failure reason preserved, so a caller can log
+// why host execution was refused instead of silently proceeding.
+func (m *Manager) CurrentMode() (Mode, error) {
 	if m == nil {
-		return ModeDev
+		return ModeUnknown, fmt.Errorf("%w: sandbox manager is nil", ErrModeNotAuthorized)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	mode, err := m.loadLocked()
-	if err != nil {
-		return ModeDev
-	}
-	return mode
+	return m.loadLocked()
 }
 
 func (m *Manager) Set(mode Mode) error {
@@ -139,20 +157,23 @@ func (m *Manager) Set(mode Mode) error {
 	return nil
 }
 
+// loadLocked reads the persisted mode. Only an explicitly stored, valid mode
+// authorises anything. A missing file is not "dev": a fresh home has no
+// authorisation yet, and the operator must call Set to grant one.
 func (m *Manager) loadLocked() (Mode, error) {
 	data, err := os.ReadFile(m.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return ModeDev, nil
+		return ModeUnknown, fmt.Errorf("%w: %s does not exist; run the sandbox mode command to authorize dev, iso, or workspace-write", ErrModeNotAuthorized, m.path)
 	}
 	if err != nil {
-		return ModeDev, err
+		return ModeUnknown, fmt.Errorf("%w: read %s: %v", ErrModeNotAuthorized, m.path, err)
 	}
 	var state persistedMode
 	if err := json.Unmarshal(data, &state); err != nil {
-		return ModeDev, err
+		return ModeUnknown, fmt.Errorf("%w: parse %s: %v", ErrModeNotAuthorized, m.path, err)
 	}
 	if !state.Mode.Valid() {
-		return ModeDev, fmt.Errorf("invalid persisted sandbox mode %q", state.Mode)
+		return ModeUnknown, fmt.Errorf("%w: persisted mode %q in %s is not dev, iso, or workspace-write", ErrModeNotAuthorized, state.Mode, m.path)
 	}
 	return state.Mode, nil
 }
@@ -192,6 +213,10 @@ func (s *Snapshot) Close() {
 }
 
 func (s *Snapshot) Isolated() bool { return s != nil && s.Mode == ModeIso }
+
+// HostExecution reports the only case where tools may touch the real host: a
+// snapshot that exists and carries an explicitly authorised dev mode.
+func (s *Snapshot) HostExecution() bool { return s != nil && s.Mode == ModeDev }
 
 // Restricted reports modes that enforce the same tool boundary as iso. The
 // workspace-write mode keeps the original workspace but exposes it through a
@@ -266,7 +291,9 @@ func Prepare(mode Mode, root string) (*Snapshot, error) {
 // caller may only lower the defaults; zero means use the default limit.
 func PrepareWithLimits(mode Mode, root string, limits CopyLimits) (*Snapshot, error) {
 	if !mode.Valid() {
-		mode = ModeDev
+		// An unknown or malformed mode must not become dev. Refusing here is
+		// what keeps a sandbox initialisation failure from reaching the host.
+		return nil, fmt.Errorf("%w: cannot prepare a sandbox for mode %q", ErrModeNotAuthorized, mode.String())
 	}
 	defaults := defaultCopyLimits()
 	if limits.MaxBytes <= 0 || limits.MaxBytes > defaults.MaxBytes {

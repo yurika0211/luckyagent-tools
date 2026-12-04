@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +63,16 @@ func OpenCLITool(cfg *OpenCLIConfig, fallbackCfg *WebSearchConfig) *Tool {
 			"verbose":         {Type: "boolean", Description: "Include action, risk, workdir, source, and fallback metadata.", Required: false, Default: false},
 			"format_result":   {Type: "string", Description: "LuckyAgent tool return format: text or json.", Required: false, Default: "text"},
 		},
-		Handler: func(args map[string]any) (string, error) { return handleOpenCLI(normalized, fallbackCfg, args) },
+		// OpenCLI starts the opencli binary. RequiresContext stops Call and
+		// CallDetailed from reaching that handler with no snapshot.
+		RequiresContext: true,
+		Handler: func(args map[string]any) (string, error) {
+			return "", fmt.Errorf("%w: opencli needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
+		},
+		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			out, err := handleOpenCLI(normalized, fallbackCfg, args)
+			return ToolCallResult{Output: out}, err
+		},
 	}
 }
 

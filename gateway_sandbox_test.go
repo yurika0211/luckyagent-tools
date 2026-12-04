@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/yurika0211/luckyagent-tools/sandbox"
@@ -86,5 +87,23 @@ func TestGatewayRefusesHostProcessToolsWithoutSnapshot(t *testing.T) {
 	result, err := g.ExecuteWithContext("file_read", map[string]any{"path": "notes.md"}, "", ExecutionContext{Context: context.Background()})
 	if err != nil || result == nil || result.Output != "file-ok" {
 		t.Fatalf("file_read does not start a process and must still run: %v %+v", err, result)
+	}
+}
+
+// Registry.Call skips the gateway. The real host-process tools must refuse
+// that entry too, before their handler can start a process.
+func TestRegistryCallRefusesHostProcessTools(t *testing.T) {
+	registry := NewRegistry()
+	RegisterBuiltinTools(registry)
+
+	for _, name := range []string{"terminal", "opencli", "web_search"} {
+		_, err := registry.Call(name, map[string]any{"command": "echo hi", "query": "hi"})
+		if err == nil || !strings.Contains(err.Error(), "requires request context") {
+			t.Fatalf("%s Call: expected request-context refusal, got %v", name, err)
+		}
+		_, err = registry.CallDetailed(name, map[string]any{"command": "echo hi", "query": "hi"})
+		if err == nil || !strings.Contains(err.Error(), "requires request context") {
+			t.Fatalf("%s CallDetailed: expected request-context refusal, got %v", name, err)
+		}
 	}
 }

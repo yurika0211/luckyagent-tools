@@ -17,10 +17,7 @@ func TestTerminalFilesystemRejectsQuotedTargetWithSignificantTrailingWhitespace(
 	f := newFilesystemPolicyFixture(t)
 	// This is a sibling file outside the write root, not the existing root directory.
 	outsideFile := f.write + " "
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{
-		"command": "printf x > " + shellPathQuote(outsideFile),
-		"workdir": f.write,
-	})
+	_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote(outsideFile), f.write, "", f.policy())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "whitespace") {
 		t.Fatalf("significant literal filename whitespace must be rejected before normalization: %v", err)
 	}
@@ -39,10 +36,7 @@ func TestTerminalFilesystemRejectsQuotedTildeInsteadOfAuthorizingTheExpandedHome
 	if err := os.MkdirAll(literalDirectory, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{
-		"command": "printf x > " + shellPathQuote("~/.luckyagent/out"),
-		"workdir": f.read,
-	})
+	_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote("~/.luckyagent/out"), f.read, "", f.policy())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "tilde") {
 		t.Fatalf("quoted tilde must not be checked as shell-expanded HOME: %v", err)
 	}

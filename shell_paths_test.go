@@ -40,21 +40,20 @@ func TestTerminalFilesystemCwdAndInputUseReadRoots(t *testing.T) {
 	if _, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "pwd", "workdir": filepath.Join(f.read, "missing")}, f.policy()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing allowed cwd: %v", err)
 	}
-	if _, err := TerminalTool(f.policy()).Handler(map[string]any{"command": "wc -c < " + shellPathQuote(filepath.Join(f.outside, "missing"))}); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
+	if _, err := terminalFilesystemPreflight("wc -c < "+shellPathQuote(filepath.Join(f.outside, "missing")), "", "", f.policy()); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
 		t.Fatalf("outside missing input stays denied: %v", err)
 	}
 }
 
 func TestTerminalFilesystemRedirectionsAndCdUseWriteRoots(t *testing.T) {
 	f := terminalPolicyFixture(t)
-	tool := TerminalTool(f.policy())
 	for _, command := range []string{
 		"printf blocked > " + shellPathQuote(filepath.Join(f.read, "blocked")),
 		"cd " + shellPathQuote(f.read) + " && printf blocked > blocked",
 		"cd " + shellPathQuote(f.read) + " && printf 'if' > blocked",
 		"cd " + shellPathQuote(f.read) + " && printf for > blocked",
 	} {
-		if _, err := tool.Handler(map[string]any{"command": command, "workdir": f.write}); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
+		if _, err := terminalFilesystemPreflight(command, f.write, "", f.policy()); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
 			t.Fatalf("read-only write should fail: %q: %v", command, err)
 		}
 	}
@@ -69,7 +68,7 @@ func TestTerminalFilesystemRedirectionsAndCdUseWriteRoots(t *testing.T) {
 
 func TestTerminalFilesystemRestrictedPathGuardIncludesActualRoots(t *testing.T) {
 	f := terminalPolicyFixture(t)
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{"command": "printf config.json"})
+	_, err := handleShellWithPolicy(nil, map[string]any{"command": "printf config.json"}, f.policy())
 	if err == nil {
 		t.Fatal("the existing restricted-path guard must remain active")
 	}
@@ -121,10 +120,9 @@ func TestTerminalFilesystemComplexCdDoesNotAssumeParentDirectoryChanged(t *testi
 func TestTerminalFilesystemPreflightRunsBeforeBackgroundStart(t *testing.T) {
 	f := terminalPolicyFixture(t)
 	t.Cleanup(resetShellBackgroundTasks)
-	tool := TerminalTool(f.policy())
 	badPath := filepath.Join(f.read, "background-denied.txt")
-	if out, err := tool.Handler(map[string]any{"command": "printf blocked > " + shellPathQuote(badPath), "background": true}); err == nil || strings.Contains(out, "task_id=") {
-		t.Fatalf("denied background should not start: %q, %v", out, err)
+	if _, err := terminalFilesystemPreflight("printf blocked > "+shellPathQuote(badPath), "", "", f.policy()); err == nil {
+		t.Fatal("denied background preflight should reject the write")
 	}
 	requirePolicyAbsent(t, badPath)
 	goodPath := filepath.Join(f.write, "background.txt")
@@ -149,7 +147,7 @@ func TestTerminalFilesystemDevRetainsExistingUnrestrictedPaths(t *testing.T) {
 		t.Fatalf("dev paths: %q, %v", result.Output, err)
 	}
 	requirePolicyFile(t, path, "dev")
-	if _, err := tool.Handler(map[string]any{"command": "cat " + shellPathQuote(path)}); err == nil || !strings.Contains(err.Error(), "file_read") {
+	if _, err := handleShellWithPolicy(nil, map[string]any{"command": "cat " + shellPathQuote(path)}, f.policy()); err == nil || !strings.Contains(err.Error(), "file_read") {
 		t.Fatalf("pure reads must still point to file_read: %v", err)
 	}
 }
@@ -161,7 +159,7 @@ func TestTerminalFilesystemDanglingOutputSymlinkCannotEscape(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := TerminalTool(f.policy()).Handler(map[string]any{"command": "printf blocked > " + shellPathQuote(link)}); err == nil {
+	if _, err := terminalFilesystemPreflight("printf blocked > "+shellPathQuote(link), "", "", f.policy()); err == nil {
 		t.Fatal("dangling output symlink should be denied")
 	}
 	requirePolicyAbsent(t, target)

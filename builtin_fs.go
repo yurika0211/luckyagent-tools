@@ -142,8 +142,11 @@ func TerminalTool(policies ...FilesystemPolicy) *Tool {
 			"workdir":    {Type: "string", Description: "Optional working directory. Use when the command must run in a specific project or subdirectory.", Required: false},
 			"background": {Type: "boolean", Description: "When true, start the command and return task_id immediately. The process keeps running. Read it with terminal_output and stop it with terminal_kill. Default false.", Required: false, Default: false},
 		},
+		// A nil snapshot used to reach handleShellWithPolicy through Handler.
+		// RequiresContext makes Call and CallDetailed refuse before that.
+		RequiresContext: true,
 		Handler: func(args map[string]any) (string, error) {
-			return handleShellWithPolicy(nil, args, policy)
+			return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
 			out, err := handleShellWithPolicy(exec.Sandbox, args, policy)

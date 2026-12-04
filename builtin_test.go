@@ -19,6 +19,16 @@ import (
 	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
+func authorizedDevSnapshot(t *testing.T) *sandbox.Snapshot {
+	t.Helper()
+	snapshot, err := sandbox.Prepare(sandbox.ModeDev, t.TempDir())
+	if err != nil {
+		t.Fatalf("prepare dev snapshot: %v", err)
+	}
+	t.Cleanup(func() { snapshot.Close() })
+	return snapshot
+}
+
 func TestCurrentTimeTool(t *testing.T) {
 	r := NewRegistry()
 	RegisterBuiltinTools(r)
@@ -1102,10 +1112,11 @@ func TestFileListToolTruncatesRecursiveOutput(t *testing.T) {
 func TestShellTool(t *testing.T) {
 	r := NewRegistry()
 	RegisterBuiltinTools(r)
+	snapshot := authorizedDevSnapshot(t)
 
-	result, err := r.Call("terminal", map[string]any{
+	result, err := r.CallWithContext("terminal", map[string]any{
 		"command": "echo hello",
-	})
+	}, ExecutionContext{Context: context.Background(), Sandbox: snapshot})
 	if err != nil {
 		t.Fatalf("terminal call: %v", err)
 	}
@@ -1388,7 +1399,7 @@ func TestShellTimeoutKillsChildProcesses(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child-alive")
 	command := fmt.Sprintf("sleep 30 & echo $! > %s; wait", marker)
 	start := time.Now()
-	_, err := handleShell(map[string]any{"command": command, "timeout": 1})
+	_, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{"command": command, "timeout": 1}, FilesystemPolicy{})
 	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "timed out after 1 seconds") {
 		t.Fatalf("expected timeout error, got %v", err)

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -143,8 +142,11 @@ func TerminalTool(policies ...FilesystemPolicy) *Tool {
 			"workdir":    {Type: "string", Description: "Optional working directory. Use when the command must run in a specific project or subdirectory.", Required: false},
 			"background": {Type: "boolean", Description: "When true, start the command and return task_id immediately. The process keeps running. Read it with terminal_output and stop it with terminal_kill. Default false.", Required: false, Default: false},
 		},
+		// A nil snapshot used to reach handleShellWithPolicy through Handler.
+		// RequiresContext makes Call and CallDetailed refuse before that.
+		RequiresContext: true,
 		Handler: func(args map[string]any) (string, error) {
-			return handleShellWithPolicy(nil, args, policy)
+			return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
 			out, err := handleShellWithPolicy(exec.Sandbox, args, policy)
@@ -234,13 +236,21 @@ func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, poli
 			workdir = ws
 		}
 	}
-	if snapshot == nil || snapshot.Mode != sandbox.ModeDev {
-		if !policy.AllowOutsideSandbox {
-			var err error
-			workdir, err = terminalFilesystemPreflight(command, workdir, cwd, policy)
-			if err != nil {
-				return "", err
-			}
+	// An authorised dev snapshot still runs the preflight so a missing file or a
+	// restricted path fails before a process starts. Outside-root denial is
+	// skipped for that snapshot, because dev is allowed to use host paths.
+	// A nil snapshot keeps the original denial and then refuses to start.
+	preflightPolicy := policy
+	runPreflight := !policy.AllowOutsideSandbox
+	if snapshot != nil && snapshot.Mode == sandbox.ModeDev {
+		preflightPolicy.AllowOutsideSandbox = true
+		runPreflight = true
+	}
+	if runPreflight {
+		var err error
+		workdir, err = terminalFilesystemPreflight(command, workdir, cwd, preflightPolicy)
+		if err != nil {
+			return "", err
 		}
 	}
 
@@ -258,18 +268,12 @@ func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, poli
 	}
 
 	ctx := time.Duration(timeout) * time.Second
-	var cmd *exec.Cmd
-	var err error
-	if snapshot != nil {
-		cmd, err = snapshot.Command(fullCommand, workdir, env)
-	} else {
-		cmd, err = buildShellCommand(fullCommand)
+	if !sandboxModeCanStartProcess(snapshot) {
+		return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 	}
+	cmd, err := snapshot.Command(fullCommand, workdir, env)
 	if err != nil {
 		return "", err
-	}
-	if workdir != "" && snapshot == nil {
-		cmd.Dir = workdir
 	}
 
 	var stdout, stderr bytes.Buffer

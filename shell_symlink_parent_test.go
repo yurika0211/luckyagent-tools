@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 func TestTerminalFilesystemRejectsSymlinkBeforeParentTraversal(t *testing.T) {
@@ -21,7 +23,6 @@ func TestTerminalFilesystemRejectsSymlinkBeforeParentTraversal(t *testing.T) {
 	if err := os.Symlink(outsideDir, link); err != nil {
 		t.Fatal(err)
 	}
-	tool := TerminalTool(f.policy())
 	for _, tc := range []struct {
 		name, output, filename string
 	}{
@@ -30,10 +31,7 @@ func TestTerminalFilesystemRejectsSymlinkBeforeParentTraversal(t *testing.T) {
 		{"relative", "link/../escaped2.txt", "escaped2.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := tool.Handler(map[string]any{
-				"command": "printf x > " + shellPathQuote(tc.output),
-				"workdir": f.write,
-			})
+			_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote(tc.output), f.write, "", f.policy())
 			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
 				t.Fatalf("ambiguous symlink/.. must fail before execution, got %v", err)
 			}
@@ -69,10 +67,7 @@ func TestTerminalFilesystemConservativelyRejectsInternalSymlinkParentTraversal(t
 	if err := os.Symlink(insideDir, link); err != nil {
 		t.Fatal(err)
 	}
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{
-		"command": "printf x > " + shellPathQuote(link+"/../blocked.txt"),
-		"workdir": f.write,
-	})
+	_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote(link+"/../blocked.txt"), f.write, "", f.policy())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "symlink") {
 		t.Fatalf("symlink/.. ambiguity should be rejected even if both targets are allowed: %v", err)
 	}
@@ -88,12 +83,12 @@ func TestTerminalFilesystemOrdinaryParentTraversalStillWorks(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(f.write, "child"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	tool := TerminalTool(f.policy())
+	snapshot := &sandbox.Snapshot{Mode: sandbox.ModeDev}
 	for _, command := range []string{
 		"cd child && cd .. && printf ok > normal.txt",
 		"printf plain > 'child/../plain.txt'",
 	} {
-		if _, err := tool.Handler(map[string]any{"command": command, "workdir": f.write}); err != nil {
+		if _, err := handleShellWithPolicy(snapshot, map[string]any{"command": command, "workdir": f.write}, f.policy()); err != nil {
 			t.Fatalf("ordinary directories with parent traversal should remain usable: %s: %v", command, err)
 		}
 	}

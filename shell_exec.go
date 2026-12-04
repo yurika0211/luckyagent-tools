@@ -7,7 +7,19 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
+
+// sandboxModeCanStartProcess is true for an authorised dev snapshot and for a
+// restricted snapshot. A nil snapshot and ModeUnknown are not authorisation.
+// The mode is read by value so a literal snapshot used by a caller still counts.
+func sandboxModeCanStartProcess(snapshot *sandbox.Snapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	return snapshot.Mode == sandbox.ModeDev || snapshot.Restricted()
+}
 
 func buildShellCommand(command string) (*exec.Cmd, error) {
 	if runtime.GOOS != "windows" {

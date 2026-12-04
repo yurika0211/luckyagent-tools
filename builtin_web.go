@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 	searchpkg "github.com/yurika0211/luckyagent-tools/search"
 	utils "github.com/yurika0211/luckyagent-tools/textutil"
 )
@@ -80,7 +81,16 @@ func WebSearchTool(cfg *WebSearchConfig) *Tool {
 			"format":  {Type: "string", Description: "Return format: text or json.", Required: false, Default: "text"},
 			"verbose": {Type: "boolean", Description: "Include engine attempts and failure diagnostics.", Required: false, Default: false},
 		},
-		Handler:      func(args map[string]any) (string, error) { return handleWebSearch(cfg, args) },
+		// Quick and deep search start curl or a helper process. RequiresContext
+		// stops Call and CallDetailed from reaching that handler with no snapshot.
+		RequiresContext: true,
+		Handler: func(args map[string]any) (string, error) {
+			return "", fmt.Errorf("%w: web_search needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
+		},
+		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			out, err := handleWebSearch(cfg, args)
+			return ToolCallResult{Output: out}, err
+		},
 		ParallelSafe: true,
 		PolicySafe:   true,
 	}

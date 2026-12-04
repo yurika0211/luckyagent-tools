@@ -160,16 +160,12 @@ func shellBoolArg(args map[string]any, key string) bool {
 func shellBackgroundStart(snapshot *sandbox.Snapshot, args map[string]any, command, fullCommand, workdir string, env map[string]string) (string, error) {
 	var cmd *exec.Cmd
 	var err error
-	if snapshot != nil {
-		cmd, err = snapshot.Command(fullCommand, workdir, env)
-	} else {
-		cmd, err = buildShellCommand(fullCommand)
+	if !sandboxModeCanStartProcess(snapshot) {
+		return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 	}
+	cmd, err = snapshot.Command(fullCommand, workdir, env)
 	if err != nil {
 		return "", err
-	}
-	if workdir != "" && snapshot == nil {
-		cmd.Dir = workdir
 	}
 	task, err := shellBackground.start(cmd, command)
 	if err != nil {

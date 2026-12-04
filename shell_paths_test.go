@@ -23,25 +23,24 @@ func shellPathQuote(path string) string { return "'" + strings.ReplaceAll(path, 
 
 func TestTerminalFilesystemCwdAndInputUseReadRoots(t *testing.T) {
 	f := terminalPolicyFixture(t)
-	tool := TerminalTool(f.policy())
-	if out, err := tool.Handler(map[string]any{"command": "pwd", "workdir": f.read}); err != nil || !strings.Contains(out, f.read) {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "pwd", "workdir": f.read}, f.policy()); err != nil || !strings.Contains(out, f.read) {
 		t.Fatalf("read root cwd: %q, %v", out, err)
 	}
 	input := filepath.Join(f.read, "input with spaces.txt")
 	if err := os.WriteFile(input, []byte("four"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := tool.Handler(map[string]any{"command": "wc -c < " + shellPathQuote(input)}); err != nil || !strings.Contains(out, "4") {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "wc -c < " + shellPathQuote(input)}, f.policy()); err != nil || !strings.Contains(out, "4") {
 		t.Fatalf("input redirection: %q, %v", out, err)
 	}
 	missing := filepath.Join(f.read, "missing.txt")
-	if _, err := tool.Handler(map[string]any{"command": "wc -c < " + shellPathQuote(missing)}); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "not_found") {
+	if _, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "wc -c < " + shellPathQuote(missing)}, f.policy()); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "not_found") {
 		t.Fatalf("missing allowed input: %v", err)
 	}
-	if _, err := tool.Handler(map[string]any{"command": "pwd", "workdir": filepath.Join(f.read, "missing")}); !errors.Is(err, os.ErrNotExist) {
+	if _, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "pwd", "workdir": filepath.Join(f.read, "missing")}, f.policy()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing allowed cwd: %v", err)
 	}
-	if _, err := tool.Handler(map[string]any{"command": "wc -c < " + shellPathQuote(filepath.Join(f.outside, "missing"))}); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
+	if _, err := TerminalTool(f.policy()).Handler(map[string]any{"command": "wc -c < " + shellPathQuote(filepath.Join(f.outside, "missing"))}); err == nil || !strings.Contains(err.Error(), "outside sandbox") {
 		t.Fatalf("outside missing input stays denied: %v", err)
 	}
 }
@@ -62,7 +61,7 @@ func TestTerminalFilesystemRedirectionsAndCdUseWriteRoots(t *testing.T) {
 	requirePolicyAbsent(t, filepath.Join(f.read, "blocked"))
 	requirePolicyAbsent(t, filepath.Join(f.write, "blocked"))
 	command := "cd -- " + shellPathQuote(f.write) + " && printf first > 'new note.txt' && printf second >> 'new note.txt'"
-	if out, err := tool.Handler(map[string]any{"command": command}); err != nil {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": command}, f.policy()); err != nil {
 		t.Fatalf("allowed cd/write: %q, %v", out, err)
 	}
 	requirePolicyFile(t, filepath.Join(f.write, "new note.txt"), "firstsecond")
@@ -86,12 +85,11 @@ func TestTerminalFilesystemRestrictedPathGuardIncludesActualRoots(t *testing.T) 
 
 func TestTerminalFilesystemQuotedOperatorsAndDescriptorCopiesAreNotPaths(t *testing.T) {
 	f := terminalPolicyFixture(t)
-	tool := TerminalTool(f.policy())
 	text := "literal > " + filepath.Join(f.outside, "not-a-target")
-	if out, err := tool.Handler(map[string]any{"command": "printf '%s' " + shellPathQuote(text)}); err != nil || !strings.Contains(out, text) {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "printf '%s' " + shellPathQuote(text)}, f.policy()); err != nil || !strings.Contains(out, text) {
 		t.Fatalf("quoted operator: %q, %v", out, err)
 	}
-	if out, err := tool.Handler(map[string]any{"command": "printf descriptor > copied.txt 2>&1", "workdir": f.write}); err != nil {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "printf descriptor > copied.txt 2>&1", "workdir": f.write}, f.policy()); err != nil {
 		t.Fatalf("fd duplication: %q, %v", out, err)
 	}
 	requirePolicyFile(t, filepath.Join(f.write, "copied.txt"), "descriptor")
@@ -103,7 +101,7 @@ func TestTerminalFilesystemHeredocBodiesAreData(t *testing.T) {
 	outPath := filepath.Join(f.write, "heredoc.txt")
 	body := "cd " + f.outside + "\nbody > " + filepath.Join(f.outside, "not-a-target") + "\n"
 	command := "cat <<'EOF' > " + shellPathQuote(outPath) + "\n" + body + "EOF\n"
-	if out, err := TerminalTool(f.policy()).Handler(map[string]any{"command": command}); err != nil {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": command}, f.policy()); err != nil {
 		t.Fatalf("heredoc data: %q, %v", out, err)
 	}
 	requirePolicyFile(t, outPath, body)
@@ -113,7 +111,7 @@ func TestTerminalFilesystemHeredocBodiesAreData(t *testing.T) {
 func TestTerminalFilesystemComplexCdDoesNotAssumeParentDirectoryChanged(t *testing.T) {
 	f := terminalPolicyFixture(t)
 	command := "(cd " + shellPathQuote(f.read) + "); printf parent > parent.txt"
-	if out, err := TerminalTool(f.policy()).Handler(map[string]any{"command": command, "workdir": f.write}); err != nil {
+	if out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": command, "workdir": f.write}, f.policy()); err != nil {
 		t.Fatalf("subshell cd: %q, %v", out, err)
 	}
 	requirePolicyFile(t, filepath.Join(f.write, "parent.txt"), "parent")
@@ -130,7 +128,7 @@ func TestTerminalFilesystemPreflightRunsBeforeBackgroundStart(t *testing.T) {
 	}
 	requirePolicyAbsent(t, badPath)
 	goodPath := filepath.Join(f.write, "background.txt")
-	out, err := tool.Handler(map[string]any{"command": "printf background > " + shellPathQuote(goodPath), "background": true})
+	out, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{"command": "printf background > " + shellPathQuote(goodPath), "background": true}, f.policy())
 	if err != nil {
 		t.Fatal(err)
 	}

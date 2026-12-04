@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 func TestTerminalFilesystemRejectsQuotedTargetWithSignificantTrailingWhitespace(t *testing.T) {
@@ -53,10 +55,10 @@ func TestTerminalFilesystemUnquotedHomeExpansionStillWorks(t *testing.T) {
 		t.Skip("POSIX shell unquoted tilde expansion")
 	}
 	f := newFilesystemPolicyFixture(t)
-	if _, err := TerminalTool(f.policy()).Handler(map[string]any{
+	if _, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{
 		"command": "printf home > ~/.luckyagent/home.txt",
 		"workdir": f.read,
-	}); err != nil {
+	}, f.policy()); err != nil {
 		t.Fatalf("ordinary shell HOME expansion should remain usable: %v", err)
 	}
 	requirePolicyFile(t, filepath.Join(f.builtin, "home.txt"), "home")

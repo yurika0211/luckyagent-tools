@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 func TestTerminalFilesystemRejectsSymlinkBeforeParentTraversal(t *testing.T) {
@@ -88,12 +90,12 @@ func TestTerminalFilesystemOrdinaryParentTraversalStillWorks(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(f.write, "child"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	tool := TerminalTool(f.policy())
+	snapshot := &sandbox.Snapshot{Mode: sandbox.ModeDev}
 	for _, command := range []string{
 		"cd child && cd .. && printf ok > normal.txt",
 		"printf plain > 'child/../plain.txt'",
 	} {
-		if _, err := tool.Handler(map[string]any{"command": command, "workdir": f.write}); err != nil {
+		if _, err := handleShellWithPolicy(snapshot, map[string]any{"command": command, "workdir": f.write}, f.policy()); err != nil {
 			t.Fatalf("ordinary directories with parent traversal should remain usable: %s: %v", command, err)
 		}
 	}

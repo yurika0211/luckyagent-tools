@@ -193,18 +193,34 @@ func (e ErrQuotaExceeded) Error() string {
 	return fmt.Sprintf("quota exceeded for tool %s (user: %s): %s", e.Tool, e.UserID, e.Reason)
 }
 
-// requireSandboxForShellTool refuses a host-executing tool that arrived without
-// a snapshot. A nil snapshot used to fall through to buildShellCommand, so a
-// caller that lost its snapshot silently ran on the operator's host. Dev mode
-// still works: it arrives as an explicit dev snapshot built from a persisted,
-// authorised mode.
+// hostProcessTools start a process on the operator's machine. A nil snapshot
+// used to fall through to exec.Command, so a caller that lost its snapshot
+// silently ran on the host. Dev mode still works: it arrives as an explicit
+// dev snapshot built from a persisted, authorised mode. File, memory, and
+// network tools that do not start a process are not in this list.
+func hostProcessTool(name string) bool {
+	switch name {
+	case "terminal", "opencli", "document_read", "web_search", "request_credential":
+		return true
+	default:
+		return false
+	}
+}
+
+// requireSandboxForShellTool refuses a host-process tool that arrived without
+// a snapshot.
 func (g *Gateway) requireSandboxForShellTool(name string, exec ExecutionContext, args map[string]any) error {
 	canonical := g.canonicalToolName(name)
 	if exec.Sandbox == nil {
-		if canonical == "terminal" {
+		if hostProcessTool(canonical) {
 			return fmt.Errorf("%w: tool %s needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized, canonical)
 		}
 		return nil
+	}
+	if !sandboxModeCanStartProcess(exec.Sandbox) {
+		if hostProcessTool(canonical) {
+			return fmt.Errorf("%w: tool %s snapshot mode is not authorized", sandbox.ErrModeNotAuthorized, canonical)
+		}
 	}
 	return exec.Sandbox.ValidateToolArgs(canonical, args)
 }

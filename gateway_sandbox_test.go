@@ -51,3 +51,40 @@ func TestGatewayRunsTerminalWithDevSnapshot(t *testing.T) {
 		t.Fatalf("expected output, got %+v", result)
 	}
 }
+
+// opencli, document_read, web_search, and the credential terminal also start a
+// host process. A missing snapshot must stop at the gateway for each of them.
+func TestGatewayRefusesHostProcessToolsWithoutSnapshot(t *testing.T) {
+	registry := NewRegistry()
+	registry.Register(&Tool{Name: "opencli", Enabled: true, Handler: func(map[string]any) (string, error) {
+		t.Fatal("opencli handler ran without a snapshot")
+		return "", nil
+	}})
+	registry.Register(&Tool{Name: "document_read", Enabled: true, Handler: func(map[string]any) (string, error) {
+		t.Fatal("document_read handler ran without a snapshot")
+		return "", nil
+	}})
+	registry.Register(&Tool{Name: "web_search", Enabled: true, Handler: func(map[string]any) (string, error) {
+		t.Fatal("web_search handler ran without a snapshot")
+		return "", nil
+	}})
+	registry.Register(&Tool{Name: "request_credential", Enabled: true, Handler: func(map[string]any) (string, error) {
+		t.Fatal("request_credential handler ran without a snapshot")
+		return "", nil
+	}})
+	registry.Register(&Tool{Name: "file_read", Enabled: true, Handler: func(map[string]any) (string, error) {
+		return "file-ok", nil
+	}})
+	g := NewGateway(registry)
+
+	for _, name := range []string{"opencli", "document_read", "web_search", "request_credential"} {
+		_, err := g.ExecuteWithContext(name, map[string]any{}, "", ExecutionContext{Context: context.Background()})
+		if err == nil || !errors.Is(err, sandbox.ErrModeNotAuthorized) {
+			t.Fatalf("%s: expected ErrModeNotAuthorized, got %v", name, err)
+		}
+	}
+	result, err := g.ExecuteWithContext("file_read", map[string]any{"path": "notes.md"}, "", ExecutionContext{Context: context.Background()})
+	if err != nil || result == nil || result.Output != "file-ok" {
+		t.Fatalf("file_read does not start a process and must still run: %v %+v", err, result)
+	}
+}

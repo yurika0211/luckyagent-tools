@@ -215,9 +215,9 @@ func TestBuiltinFunctions(t *testing.T) {
 
 	t.Run("handleShell with nil shell context", func(t *testing.T) {
 		// 测试 handleShell 在 shell context 为 nil 时的行为
-		result, err := handleShell(map[string]any{
+		result, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{
 			"command": "echo test",
-		})
+		}, FilesystemPolicy{})
 		// 不应该 panic
 		_ = result
 		_ = err

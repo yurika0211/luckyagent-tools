@@ -383,15 +383,6 @@ func (sb *SkillSandbox) stopTracked() {
 			continue
 		}
 		_ = cmd.Process.Kill()
-		done := make(chan struct{})
-		go func(c *exec.Cmd) {
-			_, _ = c.Process.Wait()
-			close(done)
-		}(cmd)
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
 	}
 }
 

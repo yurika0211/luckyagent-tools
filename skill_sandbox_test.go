@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -399,11 +400,18 @@ func TestSandboxExecuteWithContext(t *testing.T) {
 }
 
 func TestCancelStopsTrackedSkillProcessAndLeavesTheOtherSandbox(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sleep command requires Unix")
+	}
+
 	reg := NewRegistry()
 	a := NewSkillSandbox(reg, DefaultSandboxConfig())
 	b := NewSkillSandbox(NewRegistry(), DefaultSandboxConfig())
-	release := make(chan struct{})
-	tracked := make(chan [2]*exec.Cmd, 1)
+
+	started := make(chan struct{}, 1)
+	cmdAExited := make(chan error, 1)
+	handlerDone := make(chan struct{})
+
 	reg.Register(&Tool{
 		Name:       "holds_child",
 		Category:   CatSkill,
@@ -411,27 +419,35 @@ func TestCancelStopsTrackedSkillProcessAndLeavesTheOtherSandbox(t *testing.T) {
 		Permission: PermAuto,
 		Enabled:    true,
 		Handler: func(map[string]any) (string, error) {
+			defer close(handlerDone)
 			cmdA := exec.Command("sleep", "30")
-			cmdB := exec.Command("sleep", "30")
 			if err := cmdA.Start(); err != nil {
 				return "", err
 			}
-			if err := cmdB.Start(); err != nil {
-				_ = cmdA.Process.Kill()
-				return "", err
-			}
 			a.Track(cmdA)
-			b.Track(cmdB)
-			tracked <- [2]*exec.Cmd{cmdA, cmdB}
-			<-release
+			started <- struct{}{}
 			err := cmdA.Wait()
-			if cmdB.Process != nil {
-				_ = cmdB.Process.Kill()
-			}
+			cmdAExited <- err
 			return "done", err
 		},
 	})
-	defer close(release)
+
+	cmdB := exec.Command("sleep", "30")
+	if err := cmdB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	b.Track(cmdB)
+	cmdBExited := make(chan error, 1)
+	go func() {
+		cmdBExited <- cmdB.Wait()
+	}()
+	t.Cleanup(func() {
+		if cmdB.Process != nil {
+			_ = cmdB.Process.Kill()
+		}
+		<-cmdBExited
+		<-handlerDone
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -440,18 +456,13 @@ func TestCancelStopsTrackedSkillProcessAndLeavesTheOtherSandbox(t *testing.T) {
 		_, err := a.ExecuteWithContext(ctx, "holds_child", nil)
 		finished <- err
 	}()
-	var children [2]*exec.Cmd
+
 	select {
-	case children = <-tracked:
+	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatal("handler did not track both children before cancel")
+		t.Fatal("handler did not start and track child before cancel")
 	}
-	cmdA, cmdB := children[0], children[1]
-	defer func() {
-		if cmdB.Process != nil {
-			_ = cmdB.Process.Kill()
-		}
-	}()
+
 	cancel()
 
 	select {
@@ -462,20 +473,13 @@ func TestCancelStopsTrackedSkillProcessAndLeavesTheOtherSandbox(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("ExecuteWithContext did not return after cancel")
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmdA.Wait() }()
 	select {
-	case <-exited:
+	case <-cmdAExited:
 	case <-time.After(3 * time.Second):
 		t.Fatal("sandbox A left its tracked process running")
 	}
-	alive := make(chan struct{})
-	go func() {
-		_ = cmdB.Wait()
-		close(alive)
-	}()
 	select {
-	case <-alive:
+	case <-cmdBExited:
 		t.Fatal("cancelling sandbox A stopped sandbox B")
 	case <-time.After(200 * time.Millisecond):
 	}

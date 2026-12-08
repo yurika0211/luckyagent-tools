@@ -2,6 +2,8 @@ package tool
 
 import (
 	"context"
+	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -394,6 +396,92 @@ func TestSandboxExecuteWithContext(t *testing.T) {
 	}
 	if result != "context ok" {
 		t.Errorf("expected 'context ok', got %s", result)
+	}
+}
+
+func TestCancelStopsTrackedSkillProcessAndLeavesTheOtherSandbox(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sleep command requires Unix")
+	}
+
+	reg := NewRegistry()
+	a := NewSkillSandbox(reg, DefaultSandboxConfig())
+	b := NewSkillSandbox(NewRegistry(), DefaultSandboxConfig())
+
+	started := make(chan struct{}, 1)
+	cmdAExited := make(chan error, 1)
+	handlerDone := make(chan struct{})
+
+	reg.Register(&Tool{
+		Name:       "holds_child",
+		Category:   CatSkill,
+		Source:     "test",
+		Permission: PermAuto,
+		Enabled:    true,
+		Handler: func(map[string]any) (string, error) {
+			defer close(handlerDone)
+			cmdA := exec.Command("sleep", "30")
+			if err := cmdA.Start(); err != nil {
+				return "", err
+			}
+			a.Track(cmdA)
+			started <- struct{}{}
+			err := cmdA.Wait()
+			cmdAExited <- err
+			return "done", err
+		},
+	})
+
+	cmdB := exec.Command("sleep", "30")
+	if err := cmdB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	b.Track(cmdB)
+	cmdBExited := make(chan error, 1)
+	go func() {
+		cmdBExited <- cmdB.Wait()
+	}()
+	t.Cleanup(func() {
+		if cmdB.Process != nil {
+			_ = cmdB.Process.Kill()
+		}
+		<-cmdBExited
+		<-handlerDone
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := a.ExecuteWithContext(ctx, "holds_child", nil)
+		finished <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not start and track child before cancel")
+	}
+
+	cancel()
+
+	select {
+	case err := <-finished:
+		if err == nil {
+			t.Fatal("cancelling sandbox A returned success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ExecuteWithContext did not return after cancel")
+	}
+	select {
+	case <-cmdAExited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sandbox A left its tracked process running")
+	}
+	select {
+	case <-cmdBExited:
+		t.Fatal("cancelling sandbox A stopped sandbox B")
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

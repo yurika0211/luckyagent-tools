@@ -70,6 +70,12 @@ func OpenCLITool(cfg *OpenCLIConfig, fallbackCfg *WebSearchConfig) *Tool {
 			return "", fmt.Errorf("%w: opencli needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			if !sandboxModeCanStartProcess(exec.Sandbox) {
+				return ToolCallResult{}, fmt.Errorf("%w: opencli needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
+			}
+			if err := exec.Sandbox.ValidateToolArgs("opencli", args); err != nil {
+				return ToolCallResult{}, err
+			}
 			out, err := handleOpenCLI(normalized, fallbackCfg, args)
 			return ToolCallResult{Output: out}, err
 		},

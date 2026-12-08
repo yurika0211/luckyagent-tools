@@ -200,7 +200,7 @@ func (e ErrQuotaExceeded) Error() string {
 // network tools that do not start a process are not in this list.
 func hostProcessTool(name string) bool {
 	switch name {
-	case "terminal", "opencli", "document_read", "web_search", "request_credential":
+	case "terminal", "opencli", "document_read", "web_search":
 		return true
 	default:
 		return false

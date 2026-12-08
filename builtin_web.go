@@ -88,6 +88,12 @@ func WebSearchTool(cfg *WebSearchConfig) *Tool {
 			return "", fmt.Errorf("%w: web_search needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			if !sandboxModeCanStartProcess(exec.Sandbox) {
+				return ToolCallResult{}, fmt.Errorf("%w: web_search needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
+			}
+			if err := exec.Sandbox.ValidateToolArgs("web_search", args); err != nil {
+				return ToolCallResult{}, err
+			}
 			out, err := handleWebSearch(cfg, args)
 			return ToolCallResult{Output: out}, err
 		},

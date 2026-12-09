@@ -19,6 +19,16 @@ import (
 	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
+func authorizedDevSnapshot(t *testing.T) *sandbox.Snapshot {
+	t.Helper()
+	snapshot, err := sandbox.Prepare(sandbox.ModeDev, t.TempDir())
+	if err != nil {
+		t.Fatalf("prepare dev snapshot: %v", err)
+	}
+	t.Cleanup(func() { snapshot.Close() })
+	return snapshot
+}
+
 func TestCurrentTimeTool(t *testing.T) {
 	r := NewRegistry()
 	RegisterBuiltinTools(r)
@@ -461,10 +471,11 @@ func TestDocumentReadToolReadsDocx(t *testing.T) {
 		"word/comments.xml": `<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment><w:p><w:r><w:t>Review comment</w:t></w:r></w:p></w:comment></w:comments>`,
 	})
 
-	result, err := r.Call("document_read", map[string]any{"path": path})
+	res, err := r.CallDetailedWithContext("document_read", map[string]any{"path": path}, ExecutionContext{Context: context.Background(), Sandbox: authorizedDevSnapshot(t)})
 	if err != nil {
 		t.Fatalf("document_read docx: %v", err)
 	}
+	result := res.Output
 	if !strings.Contains(result, "Format: docx") || !strings.Contains(result, "Hello DOCX") || !strings.Contains(result, "Header text") || !strings.Contains(result, "Review comment") {
 		t.Fatalf("unexpected docx extraction:\n%s", result)
 	}
@@ -482,10 +493,11 @@ func TestDocumentReadToolReadsPptxWithLimit(t *testing.T) {
 		"ppt/notesSlides/notesSlide1.xml": `<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Speaker note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`,
 	})
 
-	result, err := r.Call("document_read", map[string]any{"path": path, "limit": 4})
+	res, err := r.CallDetailedWithContext("document_read", map[string]any{"path": path, "limit": 4}, ExecutionContext{Context: context.Background(), Sandbox: authorizedDevSnapshot(t)})
 	if err != nil {
 		t.Fatalf("document_read pptx: %v", err)
 	}
+	result := res.Output
 	if !strings.Contains(result, "Format: pptx") || !strings.Contains(result, "[Slide 1]") || !strings.Contains(result, "First slide") {
 		t.Fatalf("unexpected pptx extraction:\n%s", result)
 	}
@@ -506,10 +518,11 @@ func TestDocumentReadToolDetectsOfficeFormatByContent(t *testing.T) {
 		"word/document.xml": `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Detected DOCX</w:t></w:r></w:p></w:body></w:document>`,
 	})
 
-	result, err := r.Call("document_read", map[string]any{"path": path})
+	res, err := r.CallDetailedWithContext("document_read", map[string]any{"path": path}, ExecutionContext{Context: context.Background(), Sandbox: authorizedDevSnapshot(t)})
 	if err != nil {
 		t.Fatalf("document_read detected docx: %v", err)
 	}
+	result := res.Output
 	if !strings.Contains(result, "Format: docx") || !strings.Contains(result, "Detected DOCX") {
 		t.Fatalf("unexpected detected docx extraction:\n%s", result)
 	}
@@ -523,7 +536,7 @@ func TestDocumentReadToolRejectsLegacyOffice(t *testing.T) {
 	if err := os.WriteFile(path, []byte("legacy"), 0o600); err != nil {
 		t.Fatalf("write legacy doc: %v", err)
 	}
-	_, err := r.Call("document_read", map[string]any{"path": path})
+	_, err := r.CallDetailedWithContext("document_read", map[string]any{"path": path}, ExecutionContext{Context: context.Background(), Sandbox: authorizedDevSnapshot(t)})
 	if err == nil || !strings.Contains(err.Error(), "convert to .docx") {
 		t.Fatalf("expected legacy doc conversion error, got %v", err)
 	}
@@ -1102,10 +1115,11 @@ func TestFileListToolTruncatesRecursiveOutput(t *testing.T) {
 func TestShellTool(t *testing.T) {
 	r := NewRegistry()
 	RegisterBuiltinTools(r)
+	snapshot := authorizedDevSnapshot(t)
 
-	result, err := r.Call("terminal", map[string]any{
+	result, err := r.CallWithContext("terminal", map[string]any{
 		"command": "echo hello",
-	})
+	}, ExecutionContext{Context: context.Background(), Sandbox: snapshot})
 	if err != nil {
 		t.Fatalf("terminal call: %v", err)
 	}
@@ -1388,7 +1402,7 @@ func TestShellTimeoutKillsChildProcesses(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child-alive")
 	command := fmt.Sprintf("sleep 30 & echo $! > %s; wait", marker)
 	start := time.Now()
-	_, err := handleShell(map[string]any{"command": command, "timeout": 1})
+	_, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{"command": command, "timeout": 1}, FilesystemPolicy{})
 	elapsed := time.Since(start)
 	if err == nil || !strings.Contains(err.Error(), "timed out after 1 seconds") {
 		t.Fatalf("expected timeout error, got %v", err)

@@ -14,11 +14,11 @@ func TestBackgroundShellSurvivesTimeoutAndForegroundStillKills(t *testing.T) {
 	t.Cleanup(resetShellBackgroundTasks)
 
 	start := time.Now()
-	out, err := handleShell(map[string]any{
+	out, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{
 		"command":    "sleep 30",
 		"background": true,
 		"timeout":    1,
-	})
+	}, FilesystemPolicy{})
 	if err != nil {
 		t.Fatalf("background start: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestBackgroundShellSurvivesTimeoutAndForegroundStillKills(t *testing.T) {
 	}
 
 	fgStart := time.Now()
-	_, fgErr := handleShell(map[string]any{"command": "sleep 30", "timeout": 1})
+	_, fgErr := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{"command": "sleep 30", "timeout": 1}, FilesystemPolicy{})
 	if fgErr == nil || !strings.Contains(fgErr.Error(), "timed out after 1 seconds") {
 		t.Fatalf("foreground timeout = %v", fgErr)
 	}
@@ -73,7 +73,7 @@ func TestBackgroundWaitDoesNotKill(t *testing.T) {
 	}
 	t.Cleanup(resetShellBackgroundTasks)
 
-	out, err := handleShell(map[string]any{"command": "sleep 30", "background": true})
+	out, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{"command": "sleep 30", "background": true}, FilesystemPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestOmittedTerminalOutputTimeoutSnapshots(t *testing.T) {
 	}
 	t.Cleanup(resetShellBackgroundTasks)
 
-	out, err := handleShell(map[string]any{"command": "sleep 30", "background": true})
+	out, err := handleShellWithPolicy(authorizedDevSnapshot(t), map[string]any{"command": "sleep 30", "background": true}, FilesystemPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}

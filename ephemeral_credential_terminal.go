@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -315,17 +314,12 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 }
 
 func buildEphemeralCredentialCommand(ctx context.Context, snapshot *sandbox.Snapshot, command, workdir, envName string, secret []byte) (*exec.Cmd, error) {
-	if snapshot != nil {
-		return snapshot.CommandWithEphemeralEnv(ctx, command, workdir, map[string]string{envName: string(secret)})
+	if !sandboxModeCanStartProcess(snapshot) {
+		return nil, fmt.Errorf("%w: credential terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 	}
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	if workdir != "" {
-		cmd.Dir = workdir
-	}
-	// Do not put the secret in the command string or argv. It exists only in
-	// the child environment and disappears when the child exits.
-	cmd.Env = append(os.Environ(), envName+"="+string(secret))
-	return cmd, nil
+	// CommandWithEphemeralEnv puts the secret in the child environment only.
+	// It is not part of the command string or argv.
+	return snapshot.CommandWithEphemeralEnv(ctx, command, workdir, map[string]string{envName: string(secret)})
 }
 
 func redactEphemeralTerminalOutput(stdout, stderr string, secret []byte) string {

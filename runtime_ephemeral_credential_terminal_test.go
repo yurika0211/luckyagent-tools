@@ -32,7 +32,7 @@ func TestEphemeralCredentialTerminalInjectsAndRedactsSecret(t *testing.T) {
 		t.Fatalf("generated tool %q was not registered", name)
 	}
 
-	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a", Sandbox: authorizedDevSnapshot(t)}, map[string]any{
 		"_cwd": "/tmp",
 		"_env": map[string]string{"TOKEN": "must-not-be-used"},
 	})
@@ -106,7 +106,7 @@ func TestEphemeralCredentialTerminalExpiresAndRevokes(t *testing.T) {
 }
 
 func TestEphemeralCredentialTerminalDoesNotPutSecretInArgv(t *testing.T) {
-	cmd, err := buildEphemeralCredentialCommand(context.Background(), nil, `printf '%s' "$TOKEN"`, t.TempDir(), "TOKEN", []byte("super-secret"))
+	cmd, err := buildEphemeralCredentialCommand(context.Background(), authorizedDevSnapshot(t), `printf '%s' "$TOKEN"`, t.TempDir(), "TOKEN", []byte("super-secret"))
 	if err != nil {
 		t.Fatal(err)
 	}

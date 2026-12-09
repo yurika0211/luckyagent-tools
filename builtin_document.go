@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 const maxDocumentReadBytes = 50 * 1024 * 1024
@@ -34,13 +36,26 @@ func DocumentReadTool(policies ...FilesystemPolicy) *Tool {
 			"offset": {Type: "number", Description: "Line number to start reading extracted text from (1-indexed)", Required: false, Default: 1},
 			"limit":  {Type: "number", Description: "Maximum number of extracted text lines to return", Required: false, Default: 2000},
 		},
+		// document_read may invoke external extractors (e.g., pdftotext) on the
+		// host. RequiresContext stops Call and CallDetailed from reaching that
+		// handler without an authorized sandbox snapshot.
+		RequiresContext: true,
 		Handler: func(args map[string]any) (string, error) {
-			return handleDocumentReadWithPolicy(args, policy)
+			return "", fmt.Errorf("%w: document_read needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 	}
-	t.ContextDetailedHandler = filesystemContextHandler(func(args map[string]any, policy FilesystemPolicy) (string, error) {
+	fsHandler := filesystemContextHandler(func(args map[string]any, policy FilesystemPolicy) (string, error) {
 		return handleDocumentReadWithPolicy(args, policy)
 	}, policy)
+	t.ContextDetailedHandler = func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+		if !sandboxModeCanStartProcess(exec.Sandbox) {
+			return ToolCallResult{}, fmt.Errorf("%w: document_read needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
+		}
+		if err := exec.Sandbox.ValidateToolArgs("document_read", args); err != nil {
+			return ToolCallResult{}, err
+		}
+		return fsHandler(exec, args)
+	}
 	return t
 }
 

@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 func TestTerminalFilesystemRejectsQuotedTargetWithSignificantTrailingWhitespace(t *testing.T) {
@@ -15,10 +17,7 @@ func TestTerminalFilesystemRejectsQuotedTargetWithSignificantTrailingWhitespace(
 	f := newFilesystemPolicyFixture(t)
 	// This is a sibling file outside the write root, not the existing root directory.
 	outsideFile := f.write + " "
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{
-		"command": "printf x > " + shellPathQuote(outsideFile),
-		"workdir": f.write,
-	})
+	_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote(outsideFile), f.write, "", f.policy())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "whitespace") {
 		t.Fatalf("significant literal filename whitespace must be rejected before normalization: %v", err)
 	}
@@ -37,10 +36,7 @@ func TestTerminalFilesystemRejectsQuotedTildeInsteadOfAuthorizingTheExpandedHome
 	if err := os.MkdirAll(literalDirectory, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := TerminalTool(f.policy()).Handler(map[string]any{
-		"command": "printf x > " + shellPathQuote("~/.luckyagent/out"),
-		"workdir": f.read,
-	})
+	_, err := terminalFilesystemPreflight("printf x > "+shellPathQuote("~/.luckyagent/out"), f.read, "", f.policy())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "tilde") {
 		t.Fatalf("quoted tilde must not be checked as shell-expanded HOME: %v", err)
 	}
@@ -53,10 +49,10 @@ func TestTerminalFilesystemUnquotedHomeExpansionStillWorks(t *testing.T) {
 		t.Skip("POSIX shell unquoted tilde expansion")
 	}
 	f := newFilesystemPolicyFixture(t)
-	if _, err := TerminalTool(f.policy()).Handler(map[string]any{
+	if _, err := handleShellWithPolicy(&sandbox.Snapshot{Mode: sandbox.ModeDev}, map[string]any{
 		"command": "printf home > ~/.luckyagent/home.txt",
 		"workdir": f.read,
-	}); err != nil {
+	}, f.policy()); err != nil {
 		t.Fatalf("ordinary shell HOME expansion should remain usable: %v", err)
 	}
 	requirePolicyFile(t, filepath.Join(f.builtin, "home.txt"), "home")

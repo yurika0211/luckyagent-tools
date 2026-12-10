@@ -501,6 +501,9 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 	if err := validateFetchURL(rawURL); err != nil {
 		return "", err
 	}
+	if err := checkHostBreaker(rawURL); err != nil {
+		return "", err
+	}
 	method := "GET"
 	if m, ok := args["method"].(string); ok && strings.TrimSpace(m) != "" {
 		method = strings.ToUpper(strings.TrimSpace(m))
@@ -566,6 +569,14 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 	}
 	if requestErr == nil {
 		data, requestErr = io.ReadAll(io.LimitReader(resp.Body, int64(maxResponseBytes)+1))
+	}
+	// Host circuit breaker (#580): only network-level failures count. Any
+	// HTTP response proves the host is reachable, even when the body read
+	// failed partway.
+	if resp == nil && requestErr != nil {
+		recordHostFailure(rawURL)
+	} else if resp != nil {
+		recordHostSuccess(rawURL)
 	}
 	elapsed := time.Since(started)
 	bytesRead := len(data)

@@ -634,6 +634,9 @@ func handleWebFetch(cfg *WebSearchConfig, args map[string]any) (string, error) {
 	if cfg == nil {
 		cfg = defaultWebSearchConfig()
 	}
+	if err := checkHostBreaker(opts.URL); err != nil {
+		return "", err
+	}
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	manager := searchpkg.NewManager(buildSearchManagerConfig(cfg, provider))
 	fetchCtx, cancel := context.WithTimeout(context.Background(), time.Duration(opts.TimeoutSeconds)*time.Second)
@@ -641,6 +644,14 @@ func handleWebFetch(cfg *WebSearchConfig, args map[string]any) (string, error) {
 	result, attempts, err := manager.FetchURLWithDiagnostics(fetchCtx, opts.URL, opts.MaxChars)
 	if err == nil && (result == nil || strings.TrimSpace(result.Content) == "") {
 		err = fmt.Errorf("no readable content returned for %s", opts.URL)
+	}
+	// Host circuit breaker (#580): count a failure only when every engine
+	// came back empty-handed (no result at all). A non-nil result means the
+	// host responded, so treat it as reachable.
+	if err == nil {
+		recordHostSuccess(opts.URL)
+	} else if result == nil {
+		recordHostFailure(opts.URL)
 	}
 	elapsed := time.Since(started)
 	if err != nil {

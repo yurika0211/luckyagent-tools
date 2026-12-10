@@ -83,7 +83,7 @@ func DataTool() *Tool {
 				mode, _ := args["mode"].(string)
 				mode = strings.ToLower(strings.TrimSpace(mode))
 				if mode != "tail" && mode != "grep" {
-					return "", fmt.Errorf("invalid data log mode %q (use tail or grep)", args["mode"])
+					return "", fmt.Errorf("invalid data log mode %s (expected tail or grep)", describeToolArg(args["mode"]))
 				}
 				next := cloneToolArgs(args)
 				next["action"] = mode
@@ -97,10 +97,23 @@ func DataTool() *Tool {
 			case "schema":
 				return handleDBSchema(args)
 			default:
-				return "", fmt.Errorf("invalid data action %q (use log, query, csv, sql, or schema)", args["action"])
+				return "", fmt.Errorf("invalid data action %s (expected one of: log, query, csv, sql, schema)", describeToolArg(args["action"]))
 			}
 		},
 		ParallelSafe: true,
+	}
+}
+
+// describeToolArg renders a raw argument value for error messages. It avoids
+// %q, which prints the confusing %!q(<nil>) for missing (nil) arguments.
+func describeToolArg(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return "<missing>"
+	case string:
+		return strconv.Quote(t)
+	default:
+		return fmt.Sprintf("%v (%T)", v, v)
 	}
 }
 
@@ -1411,6 +1424,9 @@ func handleDBSchema(args map[string]any) (string, error) {
 	if strings.TrimSpace(table) != "" {
 		schema, err := sqliteTableDetails(db, table, include)
 		if err != nil {
+			if entry, ok := degradedVirtualTableEntry(db, table, err); ok {
+				return prettyStructuredValue(entry)
+			}
 			return "", err
 		}
 		if include["triggers"] {
@@ -1448,6 +1464,10 @@ func handleDBSchema(args map[string]any) (string, error) {
 		}
 		schema, err := sqliteTableDetails(db, name, include)
 		if err != nil {
+			if degraded, ok := degradedVirtualTableEntry(db, name, err); ok {
+				tables = append(tables, degraded)
+				continue
+			}
 			return "", err
 		}
 		entry := map[string]any{"name": name}
@@ -2133,6 +2153,51 @@ func sqliteTableDetails(db *sql.DB, table string, include map[string]bool) (map[
 		result["foreign_keys"] = foreignKeys
 	}
 	return result, nil
+}
+
+// isMissingModuleError reports whether err comes from SQLite failing to
+// instantiate a virtual-table module (e.g. "no such module: fts5" when the
+// driver is built without the sqlite_fts5 tag).
+func isMissingModuleError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "no such module:")
+}
+
+// sqliteVirtualTableSQL returns the raw CREATE VIRTUAL TABLE statement for
+// the given table when sqlite_master shows it is a virtual table.
+func sqliteVirtualTableSQL(db *sql.DB, table string) (string, bool) {
+	var raw sql.NullString
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&raw)
+	if err != nil || !raw.Valid {
+		return "", false
+	}
+	normalized := strings.ToUpper(strings.Join(strings.Fields(raw.String), " "))
+	if !strings.Contains(normalized, "VIRTUAL TABLE") {
+		return "", false
+	}
+	return raw.String, true
+}
+
+// degradedVirtualTableEntry builds a best-effort schema entry for a virtual
+// table that cannot be introspected with the current driver (typically an
+// FTS5 table when mattn/go-sqlite3 is built without the sqlite_fts5 tag).
+// It returns ok=false for regular tables so callers keep the original error.
+func degradedVirtualTableEntry(db *sql.DB, table string, detailsErr error) (map[string]any, bool) {
+	rawSQL, isVirtual := sqliteVirtualTableSQL(db, table)
+	if !isVirtual {
+		return nil, false
+	}
+	entry := map[string]any{
+		"name":          table,
+		"virtual_table": true,
+		"sql":           rawSQL,
+	}
+	if detailsErr != nil {
+		entry["introspection_error"] = detailsErr.Error()
+		if isMissingModuleError(detailsErr) {
+			entry["note"] = "virtual-table module is not compiled into the sqlite driver; showing the raw CREATE statement instead. Rebuild with the sqlite_fts5 build tag to introspect this table."
+		}
+	}
+	return entry, true
 }
 
 func sqliteTableExists(db *sql.DB, table string) error {

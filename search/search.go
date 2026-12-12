@@ -780,6 +780,10 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 	if cached, ok := m.fetchCache.Get(rawURL, maxChars); ok {
 		return cached, nil, nil
 	}
+	// Shared with http_request. A cooling host is not dialed by any fallback engine.
+	if err := CheckDomainCooldown(rawURL); err != nil {
+		return nil, nil, err
+	}
 
 	var attempts []FetchAttempt
 	var partial *FetchResult
@@ -805,6 +809,7 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 			err = fmt.Errorf("%s returned an incomplete response", name)
 		}
 		if err == nil && result != nil && strings.TrimSpace(result.Content) != "" {
+			RecordDomainOutcome(rawURL, nil)
 			m.fetchCache.Set(rawURL, maxChars, result)
 			return result, attempts, nil
 		}
@@ -824,14 +829,23 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 			if err == nil {
 				err = contextErr
 			}
+			// A caller cancel is not a dead host. A deadline means this attempt
+			// could not reach the host, same as the final transport failure below.
+			if !errors.Is(contextErr, context.Canceled) {
+				RecordDomainOutcome(rawURL, contextErr)
+			}
 			return partial, attempts, err
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				RecordDomainOutcome(rawURL, err)
+			}
 			return partial, attempts, err
 		}
 	}
 
 	if lastErr != nil {
+		RecordDomainOutcome(rawURL, lastErr)
 		return partial, attempts, fmt.Errorf("all fetch engines failed for URL %s: %w", rawURL, lastErr)
 	}
 	return partial, attempts, fmt.Errorf("all fetch engines failed for URL: %s", rawURL)

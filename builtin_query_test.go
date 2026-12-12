@@ -7,9 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/yurika0211/luckyagent-tools/search"
 )
 
 func TestHTTPRequestRejectsMutationBodyAndUnsafeHeaders(t *testing.T) {
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	r := NewRegistry()
 	RegisterBuiltinTools(r)
 

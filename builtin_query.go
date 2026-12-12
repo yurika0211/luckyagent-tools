@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/yurika0211/luckyagent-tools/search"
 	utils "github.com/yurika0211/luckyagent-tools/textutil"
 	yaml "gopkg.in/yaml.v3"
 )
@@ -534,6 +535,10 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 	}
 	req.Header.Set("User-Agent", "luckyagent-http-request")
 
+	if err := search.CheckDomainCooldown(rawURL); err != nil {
+		return "", err
+	}
+
 	if rawHeaders, ok := args["headers_json"].(string); ok && strings.TrimSpace(rawHeaders) != "" {
 		var headers map[string]string
 		if err := json.Unmarshal([]byte(rawHeaders), &headers); err != nil {
@@ -567,6 +572,9 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 	if requestErr == nil {
 		data, requestErr = io.ReadAll(io.LimitReader(resp.Body, int64(maxResponseBytes)+1))
 	}
+	// 4xx/5xx still return a response, so only a failed round trip is recorded.
+	// RecordDomainOutcome ignores context.Canceled.
+	search.RecordDomainOutcome(rawURL, requestErr)
 	elapsed := time.Since(started)
 	bytesRead := len(data)
 	partial := requestErr != nil && bytesRead > 0

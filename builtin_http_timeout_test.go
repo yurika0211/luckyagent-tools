@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yurika0211/luckyagent-tools/search"
 )
 
 const httpTimeoutTestURL = "http://93.184.216.34/timeout-test"
@@ -32,6 +34,10 @@ type httpTimeoutTestResult struct {
 }
 
 func TestHTTPRequestTimeoutDefaultsAndMaximumReachTheRequest(t *testing.T) {
+	// Timeout fixtures share a public host. Clear the process-wide streak so a
+	// prior deadline does not cool that host for the next case.
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	if got := HTTPRequestTool().Parameters["timeout"].Default; got != 30 {
 		t.Fatalf("model-visible default timeout = %v, want 30", got)
 	}
@@ -86,6 +92,8 @@ func TestHTTPRequestTimeoutDefaultsAndMaximumReachTheRequest(t *testing.T) {
 }
 
 func TestHTTPRequestBodyTimeoutRetainsPartialBytesAndFails(t *testing.T) {
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	// Spaces and a multi-byte rune ensure bytes_read describes the received
 	// payload, not the trimmed display body or its Unicode character count.
 	const prefix = " \npartial response 前缀 that arrived before the deadline\n "
@@ -136,6 +144,8 @@ func TestHTTPRequestBodyTimeoutRetainsPartialBytesAndFails(t *testing.T) {
 }
 
 func TestHTTPRequestTimeoutBeforeHeadersHasNoPartialBody(t *testing.T) {
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		<-req.Context().Done()
 	}))
@@ -157,6 +167,8 @@ func TestHTTPRequestTimeoutBeforeHeadersHasNoPartialBody(t *testing.T) {
 }
 
 func TestHTTPRequestResponseLimitIsSuccessfulTruncationNotTimeout(t *testing.T) {
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.WriteString(w, "abcdefgh")
 	}))
@@ -179,6 +191,8 @@ func TestHTTPRequestResponseLimitIsSuccessfulTruncationNotTimeout(t *testing.T) 
 }
 
 func TestHTTPRequestIncompleteBodyIsPartialButNotTimeout(t *testing.T) {
+	search.ResetDomainCooldownForTest()
+	t.Cleanup(search.ResetDomainCooldownForTest)
 	const prefix = "a response that ended before its declared content length"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(prefix)+30))

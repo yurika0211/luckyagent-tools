@@ -15,6 +15,8 @@ import (
 const fetchTimeoutTestURL = "http://93.184.216.34/page"
 
 func TestCurlFetchDeadlineRetainsRealPartialResponseBytes(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	requireFetchTestCurl(t)
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
@@ -50,6 +52,8 @@ func TestCurlFetchDeadlineRetainsRealPartialResponseBytes(t *testing.T) {
 }
 
 func TestFetchDeadlineStopsFallbackAndDoesNotCachePartialContent(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -79,6 +83,8 @@ func TestFetchDeadlineStopsFallbackAndDoesNotCachePartialContent(t *testing.T) {
 }
 
 func TestFetchPartialReadErrorCanFallbackAndCacheOnlyTheCompletePage(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	partialCalls, completeCalls := 0, 0
 	manager.fetchEngines = []FetchEngine{
@@ -110,6 +116,8 @@ func TestFetchPartialReadErrorCanFallbackAndCacheOnlyTheCompletePage(t *testing.
 }
 
 func TestFetchLateSuccessAfterDeadlineCannotBecomeSuccessfulOrCached(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -170,6 +178,8 @@ func TestFetchCancelledContextDoesNotStartEnginesOrReturnCachedSuccess(t *testin
 }
 
 func TestCurlFetchMaxCharsIsSuccessfulTruncationAndCanBeCached(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	requireFetchTestCurl(t)
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")

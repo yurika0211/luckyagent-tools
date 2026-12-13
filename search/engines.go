@@ -441,7 +441,11 @@ func fetchWithCurl(ctx context.Context, proxy, rawURL string, maxChars int) (*Fe
 			}
 			limitFetchContent(partial, maxChars)
 		}
-		return partial, fetchCommandFailure(ctx, "curl", runErr, stdout.Len())
+		failure := fetchCommandFailure(ctx, "curl", runErr, stdout.Len())
+		if curlFailureIsHostUnreachable(ctx, runErr, stdout.Len()) {
+			failure = &hostUnreachableError{err: failure}
+		}
+		return partial, failure
 	}
 	if output == "" {
 		return nil, fmt.Errorf("curl: empty response")
@@ -498,6 +502,32 @@ func fetchCommandFailure(ctx context.Context, engine string, err error, bytesRea
 		status = "partial"
 	}
 	return fmt.Errorf("%s fetch failed (status=%s, bytes_read=%d): %w", engine, status, bytesRead, err)
+}
+
+// curlFailureIsHostUnreachable decides whether a failed curl run is evidence that the
+// target itself is unreachable. Only no-byte failures count: 6 (could not resolve
+// host), 7 (could not connect), 28 (timeout) and 56 (connection reset while
+// receiving), plus the caller's deadline killing curl. Proxy problems are excluded
+// by the caller (proxied fetches are not tracked). TLS errors (35, 51, 58, 60, ...),
+// 52 (empty reply), 47 (redirect loop) and HTTP status codes are not counted: the
+// host answered. A bad hop of a -L redirect chain is still attributed to the
+// requested host; curl does not say which hop failed.
+func curlFailureIsHostUnreachable(ctx context.Context, runErr error, bytesRead int) bool {
+	if bytesRead > 0 {
+		return false
+	}
+	if contextErr := ctx.Err(); contextErr != nil {
+		return errors.Is(contextErr, context.DeadlineExceeded)
+	}
+	var exit *exec.ExitError
+	if !errors.As(runErr, &exit) {
+		return false
+	}
+	switch exit.ExitCode() {
+	case 6, 7, 28, 56:
+		return true
+	}
+	return false
 }
 
 func limitFetchContent(result *FetchResult, maxChars int) {

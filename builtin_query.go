@@ -97,7 +97,7 @@ func DataTool() *Tool {
 			case "schema":
 				return handleDBSchema(args)
 			default:
-				return "", fmt.Errorf("invalid data action %q (use log, query, csv, sql, or schema)", args["action"])
+				return "", fmt.Errorf("invalid data action %s (use log, query, csv, sql, or schema)", describeToolArg(args["action"]))
 			}
 		},
 		ParallelSafe: true,
@@ -1409,6 +1409,9 @@ func handleDBSchema(args map[string]any) (string, error) {
 	}
 
 	if strings.TrimSpace(table) != "" {
+		if sqliteFTSShadowTable(table) {
+			return "", fmt.Errorf("table %q is an fts shadow table and is omitted from schema inspection", table)
+		}
 		schema, err := sqliteTableDetails(db, table, include)
 		if err != nil {
 			return "", err
@@ -1429,10 +1432,20 @@ func handleDBSchema(args map[string]any) (string, error) {
 		return prettyStructuredValue(result)
 	}
 
+	// List tables from sqlite_master and skip FTS shadow tables
+	// (*_content, *_data, *_idx, *_docsize, *_config). PRAGMA table_info on
+	// those shadows instantiates fts5 and fails with "no such module: fts5"
+	// when the driver is built without SQLITE_ENABLE_FTS5. The parent
+	// virtual table stays in the list and is described from sqlite_master.
 	tableQuery := `SELECT name FROM sqlite_master WHERE type='table'`
 	if !includeInternal {
 		tableQuery += ` AND name NOT LIKE 'sqlite_%'`
 	}
+	tableQuery += ` AND name NOT LIKE '%\_data' ESCAPE '\'`
+	tableQuery += ` AND name NOT LIKE '%\_idx' ESCAPE '\'`
+	tableQuery += ` AND name NOT LIKE '%\_content' ESCAPE '\'`
+	tableQuery += ` AND name NOT LIKE '%\_docsize' ESCAPE '\'`
+	tableQuery += ` AND name NOT LIKE '%\_config' ESCAPE '\'`
 	tableQuery += ` ORDER BY name LIMIT ?`
 	rows, err := db.Query(tableQuery, limitTables)
 	if err != nil {
@@ -2109,6 +2122,30 @@ func dbSchemaIncludes(raw any) (map[string]bool, error) {
 
 func sqliteTableDetails(db *sql.DB, table string, include map[string]bool) (map[string]any, error) {
 	result := make(map[string]any)
+	virtual, sqlText, err := sqliteVirtualTableSQL(db, table)
+	if err != nil {
+		return nil, err
+	}
+	if virtual {
+		// FTS virtual tables and their indexes live in the fts5 module.
+		// Stay on sqlite_master so a build without FTS5 can still describe them.
+		result["virtual_table"] = true
+		if include["columns"] {
+			result["columns"] = []map[string]any{{
+				"name":          table,
+				"type":          "virtual",
+				"virtual_table": true,
+				"sql":           sqlText,
+			}}
+		}
+		if include["indexes"] {
+			result["indexes"] = []map[string]any{}
+		}
+		if include["foreign_keys"] {
+			result["foreign_keys"] = []map[string]any{}
+		}
+		return result, nil
+	}
 	if include["columns"] {
 		cols, err := sqliteTableSchema(db, table)
 		if err != nil {
@@ -2133,6 +2170,34 @@ func sqliteTableDetails(db *sql.DB, table string, include map[string]bool) (map[
 		result["foreign_keys"] = foreignKeys
 	}
 	return result, nil
+}
+
+func sqliteFTSShadowTable(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, suffix := range []string{"_data", "_idx", "_content", "_docsize", "_config"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func sqliteVirtualTableSQL(db *sql.DB, table string) (bool, string, error) {
+	var sqlText sql.NullString
+	err := db.QueryRow(
+		`SELECT sql FROM sqlite_master WHERE type='table' AND name=? AND UPPER(sql) LIKE 'CREATE VIRTUAL TABLE%'`,
+		table,
+	).Scan(&sqlText)
+	if err == sql.ErrNoRows {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("check virtual table %s: %w", table, err)
+	}
+	if !sqlText.Valid {
+		return true, "", nil
+	}
+	return true, sqlText.String, nil
 }
 
 func sqliteTableExists(db *sql.DB, table string) error {

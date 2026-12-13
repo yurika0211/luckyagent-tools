@@ -2,6 +2,7 @@ package tool
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -59,6 +60,24 @@ func MemoryTool(remember, hygiene func(args map[string]any) (string, error), rec
 func toolAction(args map[string]any) string {
 	action, _ := args["action"].(string)
 	return strings.ToLower(strings.TrimSpace(action))
+}
+
+// describeToolArg formats a tool argument without applying fmt verbs to a nil
+// interface. A missing or nil value is "<missing>"; a string is quoted; any
+// other value includes its type so callers can see why it was rejected.
+func describeToolArg(v any) string {
+	if v == nil {
+		return "<missing>"
+	}
+	switch x := v.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return "<missing>"
+		}
+		return strconv.Quote(x)
+	default:
+		return fmt.Sprintf("%v (%T)", v, v)
+	}
 }
 
 func mergedToolParams(base map[string]Param, groups ...map[string]Param) map[string]Param {

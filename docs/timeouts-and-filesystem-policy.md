@@ -34,6 +34,41 @@ every engine.
 Deliberate `max_chars`/`max_response_bytes` limits remain normal truncation;
 they do not become timeout failures.
 
+## Unreachable-host circuit breaker
+
+`http_request` and `web_fetch` share a per-process breaker so the model stops
+retrying a dead host. State is in memory only and is lost on restart.
+
+- Key: `host:port`, lower-cased, trailing dot removed, default port filled in
+  (`https://a9.com`, `https://A9.com.:443` and `https://a9.com:443` are one key;
+  `a9.com:8080` is another).
+- Closed to open: 3 consecutive host-attributable failures open the breaker for
+  10 minutes. While open, calls return a cooldown error naming the host and make
+  no network request.
+- Half-open: after the cooldown one probe is allowed at a time (a probe whose
+  result is never reported is released after 2 minutes). A failed probe re-opens
+  at once; a success closes the breaker.
+- What counts: DNS failure, connection refused/reset/unreachable and a timeout
+  with no bytes received. For `web_fetch` this is read from curl's exit code
+  (6 could not resolve host, 7 could not connect, 28 timeout, 56 reset) or the
+  deadline killing curl; `http_request` reads the Go transport error.
+- What does not count: HTTP status codes (4xx/5xx prove the host answered), TLS
+  and certificate errors (the host is up), a timeout after any bytes arrived,
+  caller cancellation, and a failing hop of a cross-host redirect in
+  `http_request`. Failures of Jina Reader, which fetches from its own servers,
+  and of Defuddle are not attributed to the target either, and a Jina success
+  does not close the breaker.
+- Proxies: if an explicit proxy or a proxy environment variable
+  (`HTTP(S)_PROXY`, `ALL_PROXY`, not exempted by `NO_PROXY`) applies to the URL,
+  the breaker is neither consulted nor updated, because a dead proxy looks the
+  same as a dead host.
+- At most 512 keys are tracked. When full, streaks that have not tripped are
+  evicted first (oldest first), then the open entry that expires soonest.
+
+Known limits: curl follows redirects, so a failure on a later hop is attributed
+to the requested host. A `web_fetch` timeout counts even when earlier engines in
+the chain used up most of the deadline.
+
 ## Explicit filesystem roots
 
 The tools API accepts an optional `FilesystemPolicy`. Existing zero-argument

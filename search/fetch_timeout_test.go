@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -15,6 +16,8 @@ import (
 const fetchTimeoutTestURL = "http://93.184.216.34/page"
 
 func TestCurlFetchDeadlineRetainsRealPartialResponseBytes(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	requireFetchTestCurl(t)
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
@@ -44,12 +47,80 @@ func TestCurlFetchDeadlineRetainsRealPartialResponseBytes(t *testing.T) {
 	if result == nil || !result.Partial || result.Truncated {
 		t.Fatalf("real curl discarded or mislabeled its partial response: %#v", result)
 	}
+	if isHostUnreachable(err) {
+		t.Fatalf("a timeout after partial content must not count against the host: %v", err)
+	}
 	if result.BytesRead != len(prefix) || !strings.Contains(result.Content, "partial response 前缀") {
 		t.Fatalf("raw bytes or partial extracted text lost: want %d bytes, result=%#v", len(prefix), result)
 	}
 }
 
+func closedLocalPort(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
+}
+
+func TestCurlFetchClassifiesRealTransportFailures(t *testing.T) {
+	requireFetchTestCurl(t)
+	clearProxyEnv(t)
+
+	// Connection refused (curl exit 7) is the target's problem.
+	_, err := NewCurlEngine("").Fetch(context.Background(), "http://"+closedLocalPort(t)+"/", 1000)
+	if err == nil || !isHostUnreachable(err) {
+		t.Fatalf("connection refused must be tagged as host unreachable: %v", err)
+	}
+
+	// A timeout with no bytes received is too.
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { <-req.Context().Done() }))
+	t.Cleanup(hang.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err = NewCurlEngine("").Fetch(ctx, hang.URL, 1000)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !isHostUnreachable(err) {
+		t.Fatalf("a timeout without bytes must be tagged as host unreachable: %v", err)
+	}
+
+	// The caller cancelling is nobody's fault.
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+	_, err = NewCurlEngine("").Fetch(ctx, hang.URL, 1000)
+	if err == nil || isHostUnreachable(err) {
+		t.Fatalf("cancellation must not be tagged: %v", err)
+	}
+}
+
+func TestDeadProxyDoesNotTripTargetHost(t *testing.T) {
+	requireFetchTestCurl(t)
+	clearProxyEnv(t)
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
+
+	cfg := DefaultSearchConfig()
+	cfg.Proxy = "http://" + closedLocalPort(t)
+	manager := NewManager(cfg)
+	manager.fetchEngines = []FetchEngine{NewCurlEngine(cfg.Proxy)}
+	const rawURL = "http://93.184.216.34/page"
+	for i := 0; i < domainFailureThreshold+1; i++ {
+		_, _, err := manager.FetchURLWithDiagnostics(context.Background(), rawURL, 1000)
+		if err == nil {
+			t.Fatal("fetch through a dead proxy succeeded")
+		}
+		var cooling *DomainCooldownError
+		if errors.As(err, &cooling) {
+			t.Fatalf("attempt %d: dead proxy tripped the target host: %v", i+1, err)
+		}
+	}
+}
+
 func TestFetchDeadlineStopsFallbackAndDoesNotCachePartialContent(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -79,6 +150,8 @@ func TestFetchDeadlineStopsFallbackAndDoesNotCachePartialContent(t *testing.T) {
 }
 
 func TestFetchPartialReadErrorCanFallbackAndCacheOnlyTheCompletePage(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	partialCalls, completeCalls := 0, 0
 	manager.fetchEngines = []FetchEngine{
@@ -110,6 +183,8 @@ func TestFetchPartialReadErrorCanFallbackAndCacheOnlyTheCompletePage(t *testing.
 }
 
 func TestFetchLateSuccessAfterDeadlineCannotBecomeSuccessfulOrCached(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	manager := NewManager(DefaultSearchConfig())
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -170,6 +245,8 @@ func TestFetchCancelledContextDoesNotStartEnginesOrReturnCachedSuccess(t *testin
 }
 
 func TestCurlFetchMaxCharsIsSuccessfulTruncationAndCanBeCached(t *testing.T) {
+	ResetDomainCooldownForTest()
+	t.Cleanup(ResetDomainCooldownForTest)
 	requireFetchTestCurl(t)
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")

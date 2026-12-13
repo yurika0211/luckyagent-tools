@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/yurika0211/luckyagent-tools/search"
 	utils "github.com/yurika0211/luckyagent-tools/textutil"
 	yaml "gopkg.in/yaml.v3"
 )
@@ -576,6 +577,14 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 			return nil
 		},
 	}
+	// Behind a proxy a failure cannot be pinned on the target (a dead proxy looks
+	// like a dead host), so proxied requests bypass the breaker entirely.
+	trackHost := !search.ProxyInUse("", rawURL)
+	if trackHost {
+		if err := search.CheckDomainCooldown(rawURL); err != nil {
+			return "", err
+		}
+	}
 	resp, requestErr := client.Do(req)
 	var data []byte
 	if resp != nil {
@@ -583,6 +592,11 @@ func handleHTTPRequest(args map[string]any) (string, error) {
 	}
 	if requestErr == nil {
 		data, requestErr = io.ReadAll(io.LimitReader(resp.Body, int64(maxResponseBytes)+1))
+	}
+	// Any response (4xx/5xx included) shows the host is reachable, so a body read
+	// that fails or times out after headers arrived is not a host failure.
+	if trackHost {
+		search.RecordHTTPOutcome(rawURL, resp, requestErr)
 	}
 	elapsed := time.Since(started)
 	bytesRead := len(data)

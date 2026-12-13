@@ -780,6 +780,26 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 	if cached, ok := m.fetchCache.Get(rawURL, maxChars); ok {
 		return cached, nil, nil
 	}
+	// Shared with http_request. A cooling host is not dialed by any fallback engine.
+	// Behind a proxy a failure cannot be pinned on the target, so the breaker is
+	// not consulted or updated for proxied fetches.
+	trackHost := !ProxyInUse(m.config.Proxy, rawURL)
+	recorded := false
+	record := func(err error) {
+		recorded = true
+		RecordDomainOutcome(rawURL, err)
+	}
+	if trackHost {
+		if err := CheckDomainCooldown(rawURL); err != nil {
+			return nil, nil, err
+		}
+		// A half-open probe slot must not stay held by an attempt that proved nothing.
+		defer func() {
+			if !recorded {
+				RecordDomainOutcome(rawURL, errNeutralOutcome)
+			}
+		}()
+	}
 
 	var attempts []FetchAttempt
 	var partial *FetchResult
@@ -792,6 +812,19 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 		result, err := eng.Fetch(ctx, rawURL, maxChars)
 		if result != nil && strings.TrimSpace(result.Source) == "" {
 			result.Source = name
+		}
+		// Judge the host from what the engine itself saw, before the caller's
+		// deadline is merged into err below.
+		if trackHost && fetchEngineContactsTarget(name) {
+			switch {
+			case isHostUnreachable(err):
+				record(err)
+			case err == nil && result != nil && !result.Partial && strings.TrimSpace(result.Content) != "":
+				record(nil)
+			case result != nil && result.BytesRead > 0:
+				// Bytes arrived, so the host answered even if the transfer broke.
+				record(nil)
+			}
 		}
 		// A late result is not a complete success after the caller's deadline.
 		if contextErr := ctx.Err(); contextErr != nil && !errors.Is(err, contextErr) {
@@ -835,6 +868,13 @@ func (m *Manager) FetchURLWithDiagnostics(ctx context.Context, rawURL string, ma
 		return partial, attempts, fmt.Errorf("all fetch engines failed for URL %s: %w", rawURL, lastErr)
 	}
 	return partial, attempts, fmt.Errorf("all fetch engines failed for URL: %s", rawURL)
+}
+
+// fetchEngineContactsTarget is true for engines that connect to the target host from
+// this machine. Jina Reader fetches on its own servers, so its failures (or success)
+// say nothing about whether this machine can reach the target.
+func fetchEngineContactsTarget(name string) bool {
+	return name == "curl" || name == "defuddle"
 }
 
 // ValidateFetchURL validates a URL for safe fetching (SSRF protection).

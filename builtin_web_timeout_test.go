@@ -18,6 +18,8 @@ import (
 )
 
 func TestWebFetchBodyDeadlineReportsPartialAndFails(t *testing.T) {
+	searchpkg.ResetDomainCooldownForTest()
+	t.Cleanup(searchpkg.ResetDomainCooldownForTest)
 	const body = "<html><body>" + "This partial page arrived before the deadline; do not claim it is complete." + "</body></html>"
 	for _, format := range []string{"text", "json"} {
 		t.Run(format, func(t *testing.T) {
@@ -72,6 +74,8 @@ func TestWebFetchBodyDeadlineReportsPartialAndFails(t *testing.T) {
 }
 
 func TestWebFetchIntentionalDisplayLimitRemainsSuccessful(t *testing.T) {
+	searchpkg.ResetDomainCooldownForTest()
+	t.Cleanup(searchpkg.ResetDomainCooldownForTest)
 	useOnlyCurlForWebFetch(t)
 	const body = "<html><body>" + "A complete article with sufficient content to pass extraction, ending normally." + "</body></html>"
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

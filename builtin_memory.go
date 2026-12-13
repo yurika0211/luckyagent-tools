@@ -23,10 +23,7 @@ func MemoryTool(remember, hygiene func(args map[string]any) (string, error), rec
 			}
 			return PermAuto
 		},
-		Parameters: mergedToolParams(map[string]Param{
-			"action":    {Type: "string", Description: "Action: remember, recall, or hygiene.", Required: true},
-			"operation": {Type: "string", Description: "For action=hygiene: audit, quarantine, delete, or restore. Defaults to audit.", Required: false, Default: "audit"},
-		}, rememberTool.Parameters, recallTool.Parameters, hygieneTool.Parameters),
+		Parameters: memoryToolParameters(rememberTool.Parameters, recallTool.Parameters, hygieneTool.Parameters),
 		Handler: func(args map[string]any) (string, error) {
 			switch toolAction(args) {
 			case "remember":
@@ -59,6 +56,18 @@ func MemoryTool(remember, hygiene func(args map[string]any) (string, error), rec
 func toolAction(args map[string]any) string {
 	action, _ := args["action"].(string)
 	return strings.ToLower(strings.TrimSpace(action))
+}
+
+func memoryToolParameters(groups ...map[string]Param) map[string]Param {
+	params := mergedToolParams(map[string]Param{
+		"action":    {Type: "string", Description: "Action: remember, recall, or hygiene.", Required: true, Schema: map[string]any{"enum": []string{"remember", "recall", "hygiene"}}},
+		"operation": {Type: "string", Description: "For action=hygiene: audit, quarantine, delete, or restore. Defaults to audit.", Required: false, Default: "audit", Schema: map[string]any{"enum": []string{"audit", "quarantine", "delete", "restore"}}},
+	}, groups...)
+	mode := params["mode"]
+	mode.Description = "Depends on action. action=remember: " + strings.Join(memoryRememberModes, ", ") + ". action=recall: " + strings.Join(memoryRecallModes, ", ") + ". Defaults to append for remember; recent when recall query is empty, otherwise search."
+	mode.Schema = map[string]any{"enum": memoryModeEnum()}
+	params["mode"] = mode
+	return params
 }
 
 func mergedToolParams(base map[string]Param, groups ...map[string]Param) map[string]Param {
@@ -180,9 +189,10 @@ func RememberTool(handler func(args map[string]any) (string, error)) *Tool {
 			},
 			"mode": {
 				Type:        "string",
-				Description: "Write mode: append, upsert_state, or supersede. upsert_state requires state_key and supersedes older active state memories.",
+				Description: "Write mode: " + strings.Join(memoryRememberModes, ", ") + ". upsert_state requires state_key and supersedes older active state memories.",
 				Required:    false,
 				Default:     "append",
+				Schema:      map[string]any{"enum": append([]string(nil), memoryRememberModes...)},
 			},
 			"format": {
 				Type:        "string",
@@ -221,8 +231,9 @@ func RecallTool(handler func(args map[string]any) (string, error), detailed ...f
 			},
 			"mode": {
 				Type:        "string",
-				Description: "Recall mode: search or recent. Defaults to recent when query is empty and search otherwise.",
+				Description: "Recall mode: " + strings.Join(memoryRecallModes, ", ") + ". Defaults to recent when query is empty and search otherwise.",
 				Required:    false,
+				Schema:      map[string]any{"enum": append([]string(nil), memoryRecallModes...)},
 			},
 			"limit": {
 				Type:        "number",

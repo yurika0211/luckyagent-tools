@@ -134,8 +134,8 @@ func (s *MemoryToolService) HandleRemember(args map[string]any) (string, error) 
 	if mode == "" {
 		mode = "append"
 	}
-	if mode != "append" && mode != "upsert_state" && mode != "supersede" {
-		return "", fmt.Errorf("mode must be append, upsert_state, or supersede")
+	if !acceptedMemoryMode(memoryRememberModes, mode) {
+		return "", fmt.Errorf("mode must be %s", strings.Join(memoryRememberModes, ", "))
 	}
 	if mode == "supersede" && len(opts.Supersedes) == 0 {
 		return "", fmt.Errorf("mode=supersede requires supersedes")
@@ -157,7 +157,7 @@ func (s *MemoryToolService) HandleRemember(args map[string]any) (string, error) 
 		Options: opts, Mode: mode,
 	})
 	if err != nil {
-		return "", err
+		return "", annotateSupersedeScopeError(mode, err)
 	}
 	if format == "json" {
 		return formatRememberJSON(memoryRememberResponse{
@@ -199,6 +199,13 @@ type memoryRememberResponse struct {
 	Aliases          []string `json:"aliases,omitempty"`
 	Tags             []string `json:"tags,omitempty"`
 	Superseded       []string `json:"superseded,omitempty"`
+}
+
+func annotateSupersedeScopeError(mode string, err error) error {
+	if mode != "supersede" || err == nil || !strings.Contains(err.Error(), "unavailable in the write scope") {
+		return err
+	}
+	return fmt.Errorf("%w; that memory is outside the current write scope; use mode=upsert_state with state_key to replace the current active state instead", err)
 }
 
 func formatRememberJSON(payload memoryRememberResponse) (string, error) {
@@ -258,8 +265,8 @@ func (s *MemoryToolService) HandleRecall(args map[string]any) (string, error) {
 			mode = "search"
 		}
 	}
-	if mode != "recent" && mode != "search" {
-		return "", fmt.Errorf("mode must be recent or search")
+	if !acceptedMemoryMode(memoryRecallModes, mode) {
+		return "", fmt.Errorf("mode must be %s", strings.Join(memoryRecallModes, ", "))
 	}
 	if mode == "search" && query == "" {
 		return "", fmt.Errorf("query is required when mode=search")

@@ -134,8 +134,8 @@ func (s *MemoryToolService) HandleRemember(args map[string]any) (string, error) 
 	if mode == "" {
 		mode = "append"
 	}
-	if mode != "append" && mode != "upsert_state" && mode != "supersede" {
-		return "", fmt.Errorf("mode must be append, upsert_state, or supersede")
+	if !acceptedMemoryMode(memoryRememberModes, mode) {
+		return "", fmt.Errorf("mode must be %s", strings.Join(memoryRememberModes, ", "))
 	}
 	if mode == "supersede" && len(opts.Supersedes) == 0 {
 		return "", fmt.Errorf("mode=supersede requires supersedes")
@@ -157,7 +157,7 @@ func (s *MemoryToolService) HandleRemember(args map[string]any) (string, error) 
 		Options: opts, Mode: mode,
 	})
 	if err != nil {
-		return "", err
+		return "", annotateSupersedeScopeError(mode, opts.Supersedes, err)
 	}
 	if format == "json" {
 		return formatRememberJSON(memoryRememberResponse{
@@ -199,6 +199,21 @@ type memoryRememberResponse struct {
 	Aliases          []string `json:"aliases,omitempty"`
 	Tags             []string `json:"tags,omitempty"`
 	Superseded       []string `json:"superseded,omitempty"`
+}
+
+// annotateSupersedeScopeError explains a rejected supersedes id. The backend returns
+// the same error whether the id does not exist or is outside the write scope, so the
+// hint names both causes. The id is checked in every mode, so switching mode while
+// leaving supersedes in place fails the same way.
+func annotateSupersedeScopeError(mode string, supersedes []string, err error) error {
+	if len(supersedes) == 0 || err == nil || !strings.Contains(err.Error(), "unavailable in the write scope") {
+		return err
+	}
+	const cause = "a supersedes id that does not exist and one outside the current write scope fail the same way"
+	if mode == "supersede" {
+		return fmt.Errorf("%w; %s, so check every id in supersedes (recall shows current ids). To replace the current active state instead, use mode=upsert_state with state_key and also remove supersedes: it is validated in every mode, so changing mode alone still fails", err, cause)
+	}
+	return fmt.Errorf("%w; supersedes is validated in every mode, not only mode=supersede: remove it or fix its ids (%s)", err, cause)
 }
 
 func formatRememberJSON(payload memoryRememberResponse) (string, error) {
@@ -258,8 +273,8 @@ func (s *MemoryToolService) HandleRecall(args map[string]any) (string, error) {
 			mode = "search"
 		}
 	}
-	if mode != "recent" && mode != "search" {
-		return "", fmt.Errorf("mode must be recent or search")
+	if !acceptedMemoryMode(memoryRecallModes, mode) {
+		return "", fmt.Errorf("mode must be %s", strings.Join(memoryRecallModes, ", "))
 	}
 	if mode == "search" && query == "" {
 		return "", fmt.Errorf("query is required when mode=search")
@@ -566,10 +581,11 @@ func (s *MemoryToolService) HandleHygiene(args map[string]any) (string, error) {
 	var (
 		report memory.HygieneReport
 	)
-	switch action {
-	case "audit", "scan", "dry_run", "dry-run":
+	canonical, _ := canonicalHygieneOperation(action)
+	switch canonical {
+	case "audit":
 		report = s.store.AuditHygiene(opts)
-	case "quarantine", "archive":
+	case "quarantine":
 		if dryRun {
 			report = s.store.AuditHygiene(opts)
 			report.Action = "quarantine"
@@ -577,7 +593,7 @@ func (s *MemoryToolService) HandleHygiene(args map[string]any) (string, error) {
 		} else {
 			report, err = s.store.QuarantineDirty(opts)
 		}
-	case "delete", "purge":
+	case "delete":
 		if !boolArg(args["confirm_delete"]) {
 			return "", fmt.Errorf("delete requires confirm_delete=true; run audit first and prefer quarantine")
 		}

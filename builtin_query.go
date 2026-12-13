@@ -105,12 +105,16 @@ func DataTool() *Tool {
 }
 
 // describeToolArg renders a raw argument value for error messages. It avoids
-// %q, which prints the confusing %!q(<nil>) for missing (nil) arguments.
+// %q, which prints the confusing %!q(<nil>) for missing (nil) arguments. Handlers
+// trim string arguments before validating, so a blank string is as good as missing.
 func describeToolArg(v any) string {
 	switch t := v.(type) {
 	case nil:
 		return "<missing>"
 	case string:
+		if strings.TrimSpace(t) == "" {
+			return "<missing>"
+		}
 		return strconv.Quote(t)
 	default:
 		return fmt.Sprintf("%v (%T)", v, v)
@@ -1424,10 +1428,12 @@ func handleDBSchema(args map[string]any) (string, error) {
 	if strings.TrimSpace(table) != "" {
 		schema, err := sqliteTableDetails(db, table, include)
 		if err != nil {
-			if entry, ok := degradedVirtualTableEntry(db, table, err); ok {
-				return prettyStructuredValue(entry)
+			// Same result shape as a normal table: table name, details, triggers.
+			degraded, ok := degradedVirtualTableDetails(db, table, err)
+			if !ok {
+				return "", err
 			}
-			return "", err
+			schema = degraded
 		}
 		if include["triggers"] {
 			triggers, err := sqliteObjects(db, "trigger", table, includeInternal, includeSQL, 0)
@@ -1464,11 +1470,11 @@ func handleDBSchema(args map[string]any) (string, error) {
 		}
 		schema, err := sqliteTableDetails(db, name, include)
 		if err != nil {
-			if degraded, ok := degradedVirtualTableEntry(db, name, err); ok {
-				tables = append(tables, degraded)
-				continue
+			degraded, ok := degradedVirtualTableDetails(db, name, err)
+			if !ok {
+				return "", err
 			}
-			return "", err
+			schema = degraded
 		}
 		entry := map[string]any{"name": name}
 		for k, v := range schema {
@@ -2177,17 +2183,18 @@ func sqliteVirtualTableSQL(db *sql.DB, table string) (string, bool) {
 	return raw.String, true
 }
 
-// degradedVirtualTableEntry builds a best-effort schema entry for a virtual
+// degradedVirtualTableDetails builds best-effort schema details for a virtual
 // table that cannot be introspected with the current driver (typically an
 // FTS5 table when mattn/go-sqlite3 is built without the sqlite_fts5 tag).
-// It returns ok=false for regular tables so callers keep the original error.
-func degradedVirtualTableEntry(db *sql.DB, table string, detailsErr error) (map[string]any, bool) {
+// It returns the same kind of map as sqliteTableDetails, so callers add the
+// table identity ("table" or "name") themselves. It returns ok=false for
+// regular tables so callers keep the original error.
+func degradedVirtualTableDetails(db *sql.DB, table string, detailsErr error) (map[string]any, bool) {
 	rawSQL, isVirtual := sqliteVirtualTableSQL(db, table)
 	if !isVirtual {
 		return nil, false
 	}
 	entry := map[string]any{
-		"name":          table,
 		"virtual_table": true,
 		"sql":           rawSQL,
 	}

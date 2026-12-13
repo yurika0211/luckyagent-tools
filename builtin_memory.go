@@ -42,7 +42,7 @@ func MemoryTool(remember, hygiene func(args map[string]any) (string, error), rec
 				}
 				return hygieneTool.Handler(next)
 			default:
-				return "", fmt.Errorf("invalid memory action %q (use remember, recall, or hygiene)", args["action"])
+				return "", fmt.Errorf("invalid memory action %s (use remember, recall, or hygiene)", describeToolArg(args["action"]))
 			}
 		},
 		DetailedHandler: func(args map[string]any) (ToolCallResult, error) {

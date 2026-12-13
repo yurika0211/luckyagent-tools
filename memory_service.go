@@ -157,7 +157,7 @@ func (s *MemoryToolService) HandleRemember(args map[string]any) (string, error) 
 		Options: opts, Mode: mode,
 	})
 	if err != nil {
-		return "", annotateSupersedeScopeError(mode, err)
+		return "", annotateSupersedeScopeError(mode, opts.Supersedes, err)
 	}
 	if format == "json" {
 		return formatRememberJSON(memoryRememberResponse{
@@ -201,11 +201,19 @@ type memoryRememberResponse struct {
 	Superseded       []string `json:"superseded,omitempty"`
 }
 
-func annotateSupersedeScopeError(mode string, err error) error {
-	if mode != "supersede" || err == nil || !strings.Contains(err.Error(), "unavailable in the write scope") {
+// annotateSupersedeScopeError explains a rejected supersedes id. The backend returns
+// the same error whether the id does not exist or is outside the write scope, so the
+// hint names both causes. The id is checked in every mode, so switching mode while
+// leaving supersedes in place fails the same way.
+func annotateSupersedeScopeError(mode string, supersedes []string, err error) error {
+	if len(supersedes) == 0 || err == nil || !strings.Contains(err.Error(), "unavailable in the write scope") {
 		return err
 	}
-	return fmt.Errorf("%w; that memory is outside the current write scope; use mode=upsert_state with state_key to replace the current active state instead", err)
+	const cause = "a supersedes id that does not exist and one outside the current write scope fail the same way"
+	if mode == "supersede" {
+		return fmt.Errorf("%w; %s, so check every id in supersedes (recall shows current ids). To replace the current active state instead, use mode=upsert_state with state_key and also remove supersedes: it is validated in every mode, so changing mode alone still fails", err, cause)
+	}
+	return fmt.Errorf("%w; supersedes is validated in every mode, not only mode=supersede: remove it or fix its ids (%s)", err, cause)
 }
 
 func formatRememberJSON(payload memoryRememberResponse) (string, error) {
@@ -573,10 +581,11 @@ func (s *MemoryToolService) HandleHygiene(args map[string]any) (string, error) {
 	var (
 		report memory.HygieneReport
 	)
-	switch action {
-	case "audit", "scan", "dry_run", "dry-run":
+	canonical, _ := canonicalHygieneOperation(action)
+	switch canonical {
+	case "audit":
 		report = s.store.AuditHygiene(opts)
-	case "quarantine", "archive":
+	case "quarantine":
 		if dryRun {
 			report = s.store.AuditHygiene(opts)
 			report.Action = "quarantine"
@@ -584,7 +593,7 @@ func (s *MemoryToolService) HandleHygiene(args map[string]any) (string, error) {
 		} else {
 			report, err = s.store.QuarantineDirty(opts)
 		}
-	case "delete", "purge":
+	case "delete":
 		if !boolArg(args["confirm_delete"]) {
 			return "", fmt.Errorf("delete requires confirm_delete=true; run audit first and prefer quarantine")
 		}

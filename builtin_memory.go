@@ -61,7 +61,7 @@ func toolAction(args map[string]any) string {
 func memoryToolParameters(groups ...map[string]Param) map[string]Param {
 	params := mergedToolParams(map[string]Param{
 		"action":    {Type: "string", Description: "Action: remember, recall, or hygiene.", Required: true, Schema: map[string]any{"enum": []string{"remember", "recall", "hygiene"}}},
-		"operation": {Type: "string", Description: "For action=hygiene: audit, quarantine, delete, or restore. Defaults to audit.", Required: false, Default: "audit", Schema: map[string]any{"enum": []string{"audit", "quarantine", "delete", "restore"}}},
+		"operation": {Type: "string", Description: memoryHygieneOperationDescription(), Required: false, Default: "audit", Schema: map[string]any{"enum": memoryHygieneOperationEnum()}},
 	}, groups...)
 	mode := params["mode"]
 	mode.Description = "Depends on action. action=remember: " + strings.Join(memoryRememberModes, ", ") + ". action=recall: " + strings.Join(memoryRecallModes, ", ") + ". Defaults to append for remember; recent when recall query is empty, otherwise search."

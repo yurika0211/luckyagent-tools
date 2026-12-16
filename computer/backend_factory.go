@@ -35,7 +35,7 @@ func NewBackend(name string, options ...BackendOptions) (Backend, error) {
 		case "windows":
 			return NewWindowsBackend()
 		case "darwin":
-			return nil, fmt.Errorf("computer: macOS backend is not available yet")
+			return NewDarwinBackend()
 		default:
 			return nil, fmt.Errorf("computer: unsupported platform %q", runtime.GOOS)
 		}
@@ -57,7 +57,7 @@ func NewBackend(name string, options ...BackendOptions) (Backend, error) {
 	case "windows", "win32":
 		return NewWindowsBackend()
 	case "darwin", "macos", "mac":
-		return nil, fmt.Errorf("computer: macOS backend is not available yet")
+		return NewDarwinBackend()
 	default:
 		return nil, fmt.Errorf("computer: unsupported backend %q", name)
 	}

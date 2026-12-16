@@ -69,8 +69,12 @@ var (
 
 // WindowsBackend captures the virtual desktop with GDI and injects input with
 // SendInput. Both APIs operate in physical pixels after DPI awareness is set,
-// matching the screenshot coordinate system exposed to the model.
-type WindowsBackend struct{}
+// matching the screenshot coordinate system exposed to the model. A resident
+// PowerShell UI Automation helper supplies the accessibility tree and native
+// element actions (#621).
+type WindowsBackend struct {
+	uia *uiaBridge
+}
 
 func NewWindowsBackend() (Backend, error) {
 	winEnableDPIAwarenessOnce.Do(func() {
@@ -78,7 +82,7 @@ func NewWindowsBackend() (Backend, error) {
 		// In that case the call simply fails and the existing mode remains valid.
 		_, _, _ = winSetProcessDPIAware.Call()
 	})
-	return &WindowsBackend{}, nil
+	return &WindowsBackend{uia: newUIABridge()}, nil
 }
 
 func (b *WindowsBackend) Name() string { return "windows" }
@@ -94,9 +98,18 @@ func (b *WindowsBackend) Capabilities(context.Context) (Capabilities, error) {
 		Keypress:      true,
 		Scroll:        true,
 		MultiDisplay:  true,
+		Accessibility: true,
 		ScaleFactor:   1,
-		BackendDetail: "Win32 GDI virtual desktop + SendInput",
+		BackendDetail: "Win32 GDI virtual desktop + SendInput; UI Automation tree/actions via PowerShell helper",
 	}, nil
+}
+
+// Accessibility returns the foreground window's UI Automation tree in native UIA
+// vocabulary; Manager normalizes it to the cross-platform contract (#621).
+func (b *WindowsBackend) Accessibility(ctx context.Context, target Target) (AccessibilityTree, error) {
+	var tree AccessibilityTree
+	err := b.uia.call(ctx, map[string]any{"op": "observe", "window": target.Window}, &tree)
+	return tree, err
 }
 
 func (b *WindowsBackend) Capture(ctx context.Context, target Target) (Observation, error) {
@@ -150,6 +163,18 @@ func (b *WindowsBackend) Perform(ctx context.Context, action Action) error {
 	if err := action.Validate(); err != nil {
 		return err
 	}
+	if action.Kind == ActionInvoke || action.Kind == ActionSetText || action.Kind == ActionFocus {
+		// Native UI Automation element action; on failure the Manager falls back
+		// to a bounds-center coordinate action (#621).
+		return b.uia.call(ctx, map[string]any{
+			"op":             "act",
+			"element_id":     action.ElementID,
+			"kind":           string(action.Kind),
+			"element_action": action.ElementAction,
+			"text":           action.Text,
+		}, nil)
+	}
+
 	x, y, _, _ := windowsVirtualScreenBounds()
 	toScreen := func(actionX, actionY int) (int, int) { return x + actionX, y + actionY }
 
@@ -211,7 +236,12 @@ func (b *WindowsBackend) Perform(ctx context.Context, action Action) error {
 	}
 }
 
-func (b *WindowsBackend) Close() error { return nil }
+func (b *WindowsBackend) Close() error {
+	if b.uia != nil {
+		return b.uia.Close()
+	}
+	return nil
+}
 
 func windowsVirtualScreenBounds() (x, y, width, height int) {
 	metric := func(index int) int {

@@ -366,6 +366,14 @@ func observationResult(obs computer.Observation) ToolCallResult {
 		"capture_bounds": obs.CaptureBounds,
 		"stable":         obs.Stable,
 	}
+	// When adaptive settle gave up on a continuously animating screen, turn the
+	// otherwise-inert Stable=false into an actionable hint so the model can
+	// decide to re-observe rather than act on a frame that is still changing
+	// (#616). A quiet screen that settled normally carries no such hint.
+	if obs.SettleTimedOut {
+		meta["screen_unstable"] = true
+		meta["retry_after_ms"] = 300
+	}
 	result := ToolCallResult{
 		Output:   fmt.Sprintf("Observed frame=%s size=%dx%d capture=%dx%d display=%s active_window=%q window_id=%s origin=(%d,%d) cursor=(%d,%d visible=%t) stable=%t", obs.FrameID, obs.Width, obs.Height, obs.CaptureBounds.Width, obs.CaptureBounds.Height, obs.DisplayID, obs.ActiveWindow, obs.WindowID, obs.OriginX, obs.OriginY, obs.CursorX, obs.CursorY, obs.CursorVisible, obs.Stable),
 		Metadata: meta,
@@ -380,6 +388,9 @@ func observationResult(obs computer.Observation) ToolCallResult {
 	}
 	if obs.FilePath == "" && len(obs.ImageData) == 0 {
 		result.Observations = nil
+	}
+	if obs.SettleTimedOut {
+		result.Output += "\nScreen still changing (animation/video); re-observe in ~300ms if you need a steady frame before acting."
 	}
 	if obs.Accessibility != nil {
 		meta["accessibility"] = obs.Accessibility

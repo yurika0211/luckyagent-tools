@@ -116,6 +116,48 @@ class PortalTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "revoked"):
             helper.Portal.check(portal)
 
+    def test_restore_token_roundtrip_and_stale_retry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            token_file = Path(tmpdir) / "portal_restore_token_control"
+            token_file.write_text("stale-tok\n", encoding="utf-8")
+
+            portal = helper.Portal.__new__(helper.Portal)
+            portal.observe_only = False
+            portal.GLib = Mock()
+            portal.GLib.Variant.side_effect = lambda signature, value: value
+            portal.bus = Mock()
+            portal.closed_subscription = None
+            portal.session = None
+            portal.restore_token_path = lambda: str(token_file)
+
+            calls = []
+
+            def fake_start(tok):
+                calls.append(tok)
+                if tok == "stale-tok":
+                    portal.session = "/stale/session"
+                    raise RuntimeError("cancelled or denied (response 2)")
+                portal.session = "/fresh/session"
+                portal.save_restore_token("fresh-tok")
+                return {"streams": [(1, {})], "devices": 3, "restore_token": "fresh-tok"}
+
+            portal._start_session = fake_start
+            portal._close_session = Mock()
+
+            restore_token = portal.load_restore_token()
+            self.assertEqual(restore_token, "stale-tok")
+            try:
+                res = portal._start_session(restore_token)
+            except RuntimeError:
+                portal.clear_restore_token()
+                portal._close_session()
+                res = portal._start_session("")
+
+            self.assertEqual(calls, ["stale-tok", ""])
+            portal._close_session.assert_called_once()
+            self.assertEqual(res["restore_token"], "fresh-tok")
+            self.assertEqual(portal.load_restore_token(), "fresh-tok")
+
 
 class AccessibilityTests(unittest.TestCase):
     def setUp(self):

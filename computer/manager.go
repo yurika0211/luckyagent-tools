@@ -296,13 +296,15 @@ func (m *Manager) StepBatch(ctx context.Context, sessionID string, actions []Act
 		m.revision++
 		s.steps++
 		movedAction.DisplayID = s.latest.DisplayID
-		if err := m.backend.Perform(ctx, movedAction); err != nil {
+		usedFallback, err := m.performWithBoundsFallback(ctx, movedAction, action, s.latest, requestID, i)
+		if err != nil {
 			execution.CompletedAt = time.Now().UTC()
 			execution.DurationMS = execution.CompletedAt.Sub(startedAt).Milliseconds()
 			execution.Error = err.Error()
 			logger.Warn("computer action failed", "request_id", requestID, "action_index", i, "action", action.Kind, "duration_ms", execution.DurationMS, "error", err)
 			return Observation{}, &BatchError{Completed: performed, Err: fmt.Errorf("request_id=%s action_index=%d: %w", requestID, i, err)}
 		}
+		execution.FellBackToCoordinates = usedFallback
 		performed++
 		execution.CompletedAt = time.Now().UTC()
 		execution.DurationMS = execution.CompletedAt.Sub(startedAt).Milliseconds()
@@ -367,6 +369,66 @@ func validateElement(action Action, tree *AccessibilityTree) error {
 	return errors.New("computer: element_id is not in the latest accessibility observation")
 }
 
+// performWithBoundsFallback runs the action, and if a native element action
+// fails, retries it as coordinate action(s) aimed at the element's accessibility
+// bounds center (#621). It reports whether the fallback path was taken. The
+// fallback actions are already in absolute backend coordinates, so they are
+// passed straight to the backend without the observation->backend remap.
+func (m *Manager) performWithBoundsFallback(ctx context.Context, moved, orig Action, obs Observation, requestID string, idx int) (bool, error) {
+	err := m.backend.Perform(ctx, moved)
+	if err == nil {
+		return false, nil
+	}
+	fallback, ok := boundsFallbackActions(orig, obs.Accessibility)
+	if !ok {
+		return false, err
+	}
+	logger.Warn("computer element action failed; trying bounds fallback",
+		"request_id", requestID, "action_index", idx, "action", orig.Kind, "error", err)
+	for _, fb := range fallback {
+		fb.DisplayID = moved.DisplayID
+		if ferr := m.backend.Perform(ctx, fb); ferr != nil {
+			return true, fmt.Errorf("native element action failed (%v) and bounds fallback failed: %w", err, ferr)
+		}
+	}
+	return true, nil
+}
+
+// boundsFallbackActions converts a failed native element action into coordinate
+// actions at the element's bounds center. invoke/focus become a single click;
+// set_text becomes a focusing click followed by a type. ok is false when the
+// action is not element-targeted or the node has no usable bounds.
+func boundsFallbackActions(action Action, tree *AccessibilityTree) ([]Action, bool) {
+	if action.ElementID == "" || tree == nil {
+		return nil, false
+	}
+	var node AccessibilityNode
+	found := false
+	for _, n := range tree.Nodes {
+		if n.ID == action.ElementID {
+			node, found = n, true
+			break
+		}
+	}
+	if !found || node.Bounds.Width <= 0 || node.Bounds.Height <= 0 {
+		return nil, false
+	}
+	cx := node.Bounds.X + node.Bounds.Width/2
+	cy := node.Bounds.Y + node.Bounds.Height/2
+	click := Action{Kind: ActionClick, RequestID: action.RequestID, X: cx, Y: cy}
+	switch action.Kind {
+	case ActionInvoke, ActionFocus:
+		return []Action{click}, true
+	case ActionSetText:
+		if action.Text == "" {
+			return []Action{click}, true
+		}
+		typeText := Action{Kind: ActionTypeText, RequestID: action.RequestID, Text: action.Text}
+		return []Action{click, typeText}, true
+	}
+	return nil, false
+}
+
 func (m *Manager) lockDesktop(ctx context.Context) error {
 	select {
 	case m.desktopMu <- struct{}{}:
@@ -410,6 +472,7 @@ func (m *Manager) captureUnlocked(ctx context.Context, sessionID string, s *sess
 		if treeErr != nil {
 			return Observation{}, treeErr
 		}
+		tree = normalizeTree(tree)
 		obs.Accessibility = &tree
 		if obs.ActiveWindow == "" {
 			obs.ActiveWindow = tree.Window

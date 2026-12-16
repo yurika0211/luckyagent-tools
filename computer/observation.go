@@ -54,7 +54,11 @@ type ActionExecution struct {
 	CursorAfterX       int        `json:"cursor_after_x,omitempty"`
 	CursorAfterY       int        `json:"cursor_after_y,omitempty"`
 	Completed          bool       `json:"completed"`
-	Error              string     `json:"error,omitempty"`
+	// FellBackToCoordinates reports that the native element action failed and the
+	// Manager reached the target by clicking/typing at its accessibility bounds
+	// center instead (#621).
+	FellBackToCoordinates bool   `json:"fell_back_to_coordinates,omitempty"`
+	Error                 string `json:"error,omitempty"`
 }
 
 // Observation is a persisted visual frame returned by a backend.
@@ -87,7 +91,12 @@ type Observation struct {
 	WindowID      string             `json:"window_id,omitempty"`
 	Accessibility *AccessibilityTree `json:"accessibility,omitempty"`
 	Stable        bool               `json:"stable,omitempty"`
-	ActionResults []ActionExecution  `json:"action_results,omitempty"`
+	// SettleTimedOut reports that adaptive settle ran its full window without the
+	// screen going quiet (continuous animation/video). Downstream callers use it
+	// to surface an actionable "screen still changing" hint instead of silently
+	// returning Stable=false, which is also the state when settle never ran.
+	SettleTimedOut bool              `json:"settle_timed_out,omitempty"`
+	ActionResults  []ActionExecution `json:"action_results,omitempty"`
 	// Unchanged reports that the post-action image matches the image the action
 	// was aimed at. The new frame is still captured and persisted; callers can
 	// avoid sending that duplicate image back to the model.

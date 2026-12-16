@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	logger "log/slog"
 )
 
 // X11Config allows tests and distributions to provide explicit binaries.
@@ -64,7 +66,13 @@ func (b *X11Backend) Capabilities(ctx context.Context) (Capabilities, error) {
 	if _, err := exec.LookPath(b.input); err != nil {
 		return Capabilities{Capture: true, BackendDetail: "screenshot only"}, fmt.Errorf("computer: x11 input requires %q (xdotool): %w", b.input, err)
 	}
-	return Capabilities{Capture: true, Click: true, DoubleClick: true, Move: true, Drag: true, TypeText: true, Keypress: true, Scroll: true, WindowCapture: true, Accessibility: true, ScaleFactor: 1, BackendDetail: "ImageMagick import with local X11 GetImage fallback + xdotool; optional AT-SPI via Python GI"}, nil
+	typeDetail := "clipboard paste (CJK-safe)"
+	if _, clipErr := resolveClipboardTool(); clipErr != nil {
+		// Without a clipboard helper, TypeText still works for ASCII via xdotool
+		// but CJK/emoji are unreliable; surface that limitation to the caller.
+		typeDetail = "xdotool type only (install wl-copy/xclip/xsel for CJK)"
+	}
+	return Capabilities{Capture: true, Click: true, DoubleClick: true, Move: true, Drag: true, TypeText: true, Keypress: true, Scroll: true, WindowCapture: true, Accessibility: true, ScaleFactor: 1, BackendDetail: "ImageMagick import with local X11 GetImage fallback + xdotool (text: " + typeDetail + "); optional AT-SPI via Python GI"}, nil
 }
 
 func (b *X11Backend) Capture(ctx context.Context, target Target) (Observation, error) {
@@ -277,6 +285,9 @@ func (b *X11Backend) Perform(ctx context.Context, action Action) error {
 	if _, err := exec.LookPath(b.input); err != nil {
 		return fmt.Errorf("computer: x11 input requires %q (xdotool): %w", b.input, err)
 	}
+	if action.Kind == ActionTypeText {
+		return b.typeText(ctx, action.Text)
+	}
 	button := map[string]string{"left": "1", "middle": "2", "right": "3"}[action.buttonOrDefault()]
 	args := []string{}
 	switch action.Kind {
@@ -296,8 +307,6 @@ func (b *X11Backend) Perform(ctx context.Context, action Action) error {
 		args = []string{"mousemove", "--sync", strconv.Itoa(action.X), strconv.Itoa(action.Y), "click", "--repeat", strconv.Itoa(count), "--delay", "80", button}
 	case ActionDrag:
 		args = []string{"mousemove", "--sync", strconv.Itoa(action.X), strconv.Itoa(action.Y), "mousedown", button, "mousemove", "--sync", strconv.Itoa(action.EndX), strconv.Itoa(action.EndY), "mouseup", button}
-	case ActionTypeText:
-		args = []string{"type", "--clearmodifiers", "--", action.Text}
 	case ActionKeypress:
 		keys := make([]string, len(action.Keys))
 		for i, key := range action.Keys {
@@ -326,6 +335,70 @@ func (b *X11Backend) Perform(ctx context.Context, action Action) error {
 		_, _ = b.runInput(cleanup, "mouseup", button)
 	}
 	return err
+}
+
+// typeText injects Unicode text. The primary path writes the text to the
+// clipboard and synthesizes a paste, which is how pyautogui/Playwright/dogtail
+// handle CJK reliably; xdotool type maps characters to keysyms individually and
+// drops most non-ASCII input (#615). The original clipboard is always restored,
+// even on mid-way failure, so the user's clipboard is never left polluted. When
+// no clipboard helper exists, it falls back to xdotool type with a warning
+// rather than silently using a path known to be unreliable for CJK.
+func (b *X11Backend) typeText(ctx context.Context, text string) error {
+	if text == "" {
+		return nil
+	}
+	tool, err := resolveClipboardTool()
+	if err != nil {
+		logger.Warn("computer: x11 clipboard paste unavailable; falling back to xdotool type (CJK/emoji may be dropped)", "error", err)
+		_, typeErr := b.runInput(ctx, "type", "--clearmodifiers", "--", text)
+		return typeErr
+	}
+	// Capture the current clipboard so a defer can restore it. A non-text or
+	// empty clipboard yields nil bytes here, which restore handles by clearing.
+	saved := tool.readClipboard(ctx, b.display)
+	defer func() {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = tool.writeClipboard(restoreCtx, b.display, saved)
+	}()
+	if err := tool.writeClipboard(ctx, b.display, []byte(text)); err != nil {
+		return fmt.Errorf("computer: write clipboard for paste: %w", err)
+	}
+	// Let the new clipboard owner settle before the paste keystroke.
+	if err := waitContext(ctx, 40*time.Millisecond); err != nil {
+		return err
+	}
+	combo := "ctrl+v"
+	if b.activeWindowIsTerminal(ctx) {
+		// Terminals bind Ctrl+V to a control character, not paste.
+		combo = "ctrl+shift+v"
+	}
+	_, err = b.runInput(ctx, "key", "--clearmodifiers", combo)
+	return err
+}
+
+// activeWindowIsTerminal best-effort detects a terminal emulator via WM_CLASS so
+// the paste uses Ctrl+Shift+V there. When xprop is missing or the lookup fails,
+// it conservatively returns false and the caller uses the ordinary Ctrl+V.
+func (b *X11Backend) activeWindowIsTerminal(ctx context.Context) bool {
+	id, err := b.runInput(ctx, "getactivewindow")
+	if err != nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	cmd := exec.CommandContext(ctx, "xprop", "-id", strings.TrimSpace(id), "WM_CLASS")
+	cmd.Env = append(os.Environ(), "DISPLAY="+b.display)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	class := strings.ToLower(string(out))
+	for _, hint := range []string{"term", "konsole", "alacritty", "kitty", "tilix", "wezterm", "foot", "urxvt", "rxvt", "xterm"} {
+		if strings.Contains(class, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeXDoToolKey(key string) string {

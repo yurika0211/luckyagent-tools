@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"image"
 	"io"
 	"os"
 	"time"
@@ -87,6 +89,7 @@ func (m *Manager) captureSettled(ctx context.Context, target Target, settle bool
 	interval := min(80*time.Millisecond, m.config.Settle/3)
 	interval = max(time.Millisecond, interval)
 	stable := 0
+	var prevSmall []byte // lazy grayscale fingerprint of `current`; only built on the dynamic path
 	for time.Now().Before(deadline) {
 		if err := waitContext(ctx, min(interval, time.Until(deadline))); err != nil {
 			discardCapture(current)
@@ -106,9 +109,33 @@ func (m *Manager) captureSettled(ctx context.Context, target Target, settle bool
 			discardCapture(next)
 			return Observation{}, err
 		}
-		unchanged := previous == nextHash && current.OriginX == next.OriginX && current.OriginY == next.OriginY && current.WindowID == next.WindowID && current.ActiveWindow == next.ActiveWindow
+		geomEqual := current.OriginX == next.OriginX && current.OriginY == next.OriginY && current.WindowID == next.WindowID && current.ActiveWindow == next.ActiveWindow
+		unchanged := previous == nextHash && geomEqual
+		// The exact fingerprints disagree but the geometry matches: decide
+		// whether the change is only localized motion (blinking cursor, ticking
+		// clock) rather than a real repaint. Static pages take the exact path
+		// above and never reach this decode, so they pay nothing for the
+		// tolerance (#616).
+		var nextSmall []byte
+		if !unchanged && geomEqual {
+			if prevSmall == nil {
+				prevSmall, _ = downsampleGray(current)
+			}
+			if small, derr := downsampleGray(next); derr == nil {
+				nextSmall = small
+				if grayFramesStable(prevSmall, small) {
+					unchanged = true
+				}
+			}
+		}
 		discardCapture(current)
 		current, previous = next, nextHash
+		switch {
+		case nextSmall != nil:
+			prevSmall = nextSmall // tolerance path decoded `next`
+		case !unchanged:
+			prevSmall = nil // geometry changed; the stale fingerprint is meaningless
+		} // exact-match path keeps prevSmall: identical IDAT means an identical frame
 		if unchanged {
 			stable++
 		} else {
@@ -119,5 +146,85 @@ func (m *Manager) captureSettled(ctx context.Context, target Target, settle bool
 			return current, nil
 		}
 	}
+	// The window elapsed without the screen going quiet: continuous animation.
+	current.SettleTimedOut = true
 	return current, nil
+}
+
+const (
+	settleGridSize  = 64 // downsample to a 64x64 grid before comparing
+	settleGrayDelta = 16 // per-cell 8-bit intensity change that counts as different
+	// settleDiffRatio is the fraction of changed cells tolerated before two
+	// frames are considered genuinely different. 0.5% of a 64x64 grid is ~20
+	// cells: enough to absorb a cursor/clock but far below a video repaint.
+	settleDiffRatio = 0.005
+)
+
+// downsampleGray decodes a capture and averages it into a settleGridSize square
+// of 8-bit grayscale luma. Localized motion perturbs only a handful of cells, so
+// a tolerant comparison of two of these fingerprints treats such frames as
+// stable while a large repaint still differs across most cells.
+func downsampleGray(obs Observation) ([]byte, error) {
+	var reader io.Reader = bytes.NewReader(obs.ImageData)
+	if len(obs.ImageData) == 0 {
+		f, err := os.Open(obs.FilePath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		reader = f
+	}
+	src, _, err := image.Decode(reader)
+	if err != nil {
+		return nil, err
+	}
+	b := src.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return nil, errors.New("computer: empty frame for settle fingerprint")
+	}
+	out := make([]byte, settleGridSize*settleGridSize)
+	for gy := 0; gy < settleGridSize; gy++ {
+		y0, y1 := b.Min.Y+gy*b.Dy()/settleGridSize, b.Min.Y+(gy+1)*b.Dy()/settleGridSize
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		for gx := 0; gx < settleGridSize; gx++ {
+			x0, x1 := b.Min.X+gx*b.Dx()/settleGridSize, b.Min.X+(gx+1)*b.Dx()/settleGridSize
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var sum, n uint64
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					r, g, bl, _ := src.At(sx, sy).RGBA()
+					// Rec. 601 luma on 16-bit channels, reduced to 8-bit.
+					sum += ((299*uint64(r) + 587*uint64(g) + 114*uint64(bl)) / 1000) >> 8
+					n++
+				}
+			}
+			if n > 0 {
+				out[gy*settleGridSize+gx] = byte(sum / n)
+			}
+		}
+	}
+	return out, nil
+}
+
+// grayFramesStable reports whether two grayscale fingerprints differ in only a
+// small fraction of cells, i.e. the visible change is localized noise.
+func grayFramesStable(a, b []byte) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	changed := 0
+	for i := range a {
+		d := int(a[i]) - int(b[i])
+		if d < 0 {
+			d = -d
+		}
+		if d > settleGrayDelta {
+			changed++
+		}
+	}
+	return float64(changed)/float64(len(a)) <= settleDiffRatio
 }

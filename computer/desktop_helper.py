@@ -203,7 +203,37 @@ class Portal:
             self.bus.signal_unsubscribe(sub)
             self.GLib.source_remove(timer)
 
-    def start(self):
+    def restore_token_path(self):
+        suffix = "observe" if self.observe_only else "control"
+        return os.path.join(os.path.expanduser("~"), ".luckyagent", "runtime", "portal_restore_token_" + suffix)
+
+    def load_restore_token(self):
+        try:
+            with open(self.restore_token_path(), "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def save_restore_token(self, token):
+        token = (token or "").strip()
+        if not token:
+            return
+        path = self.restore_token_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+        except OSError:
+            pass
+
+    def clear_restore_token(self):
+        try:
+            os.remove(self.restore_token_path())
+        except OSError:
+            pass
+
+    def _start_session(self, restore_token):
         variant = self.GLib.Variant
         interface = self.SCREEN if self.observe_only else self.REMOTE
         result = self.request(interface, "CreateSession", "(a{sv})",
@@ -213,10 +243,32 @@ class Portal:
             self.BUS, "org.freedesktop.portal.Session", "Closed", self.session,
             None, self.Gio.DBusSignalFlags.NONE, self.session_closed)
         if not self.observe_only:
-            self.request(self.REMOTE, "SelectDevices", "(oa{sv})", (self.session, {"types": variant("u", 3)}))
-        self.request(self.SCREEN, "SelectSources", "(oa{sv})", (self.session, {
-            "types": variant("u", 1), "multiple": variant("b", False)}))
+            dev_opts = {"types": variant("u", 3), "persist_mode": variant("u", 2)}
+            if restore_token:
+                dev_opts["restore_token"] = variant("s", restore_token)
+            self.request(self.REMOTE, "SelectDevices", "(oa{sv})", (self.session, dev_opts))
+        src_opts = {"types": variant("u", 1), "multiple": variant("b", False)}
+        if self.observe_only:
+            src_opts["persist_mode"] = variant("u", 2)
+            if restore_token:
+                src_opts["restore_token"] = variant("s", restore_token)
+        self.request(self.SCREEN, "SelectSources", "(oa{sv})", (self.session, src_opts))
         result = self.request(interface, "Start", "(osa{sv})", (self.session, "", {}))
+        if result.get("restore_token"):
+            self.save_restore_token(result["restore_token"])
+        return result
+
+    def start(self):
+        variant = self.GLib.Variant
+        restore_token = self.load_restore_token()
+        try:
+            result = self._start_session(restore_token)
+        except Exception:
+            if not restore_token:
+                raise
+            self.clear_restore_token()
+            self._close_session()
+            result = self._start_session("")
         streams = result.get("streams", [])
         if len(streams) != 1:
             raise RuntimeError("select exactly one monitor in the desktop portal")
@@ -418,13 +470,7 @@ class Portal:
             raise RuntimeError("unsupported Wayland input action")
         return {}
 
-    def close(self):
-        if self.encoder is not None:
-            self.encoder.set_state(self.Gst.State.NULL)
-            self.encoder = None
-        if self.pipeline is not None:
-            self.pipeline.set_state(self.Gst.State.NULL)
-            self.pipeline = None
+    def _close_session(self):
         if self.closed_subscription is not None:
             self.bus.signal_unsubscribe(self.closed_subscription)
             self.closed_subscription = None
@@ -434,6 +480,15 @@ class Portal:
             except Exception:
                 pass
             self.session = None
+
+    def close(self):
+        if self.encoder is not None:
+            self.encoder.set_state(self.Gst.State.NULL)
+            self.encoder = None
+        if self.pipeline is not None:
+            self.pipeline.set_state(self.Gst.State.NULL)
+            self.pipeline = None
+        self._close_session()
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None

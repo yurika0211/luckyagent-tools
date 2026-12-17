@@ -55,6 +55,86 @@ func TestSliceCompactInputChunksSingleWhenSmall(t *testing.T) {
 	}
 }
 
+func TestSelectInputCompressesDownToRetainedTurns(t *testing.T) {
+	est := EstimatorFunc(func(text string) int { return (len(text) + 3) / 4 })
+	var raw []Message
+	for i := 0; i < 6; i++ {
+		raw = append(raw,
+			Message{Role: "user", Content: fmt.Sprintf("goal-%d", i)},
+			Message{Role: "assistant", Content: fmt.Sprintf("answer-%d", i)},
+		)
+	}
+	// Target comfortably exceeds the whole history, so the retained tail already
+	// fits. The old positional rule picked the earliest fitting cut (index 0) and
+	// compressed nothing. The fix floors the cut at the retained turns.
+	target := EstimateMessages(est, raw) + 100
+	input, tail := SelectInput(raw, est, 2, target)
+	if len(input) != 8 {
+		t.Fatalf("expected first 4 turns (8 messages) compacted, got %d", len(input))
+	}
+	if len(tail) != 4 {
+		t.Fatalf("expected last 2 turns (4 messages) retained, got %d", len(tail))
+	}
+	if tail[0].Content != "goal-4" {
+		t.Fatalf("retained tail must start at turn 4, got %q", tail[0].Content)
+	}
+}
+
+func TestSelectInputAdvancesPastOversizedRetainedTurns(t *testing.T) {
+	est := EstimatorFunc(func(text string) int { return (len(text) + 3) / 4 })
+	raw := []Message{
+		{Role: "user", Content: "small-0"},
+		{Role: "assistant", Content: "a0"},
+		{Role: "user", Content: "small-1"},
+		{Role: "assistant", Content: "a1"},
+		{Role: "user", Content: "huge-2"},
+		{Role: "assistant", Content: strings.Repeat("big ", 500)},
+		{Role: "user", Content: "small-3"},
+		{Role: "assistant", Content: "a3"},
+	}
+	// Retain 3 turns, but a tight target forces the cut past the oversized turn 2.
+	target := EstimateMessages(est, raw[6:]) + 10
+	input, tail := SelectInput(raw, est, 3, target)
+	if EstimateMessages(est, tail) > target {
+		t.Fatalf("retained tail %d exceeds target %d", EstimateMessages(est, tail), target)
+	}
+	if len(input) == 0 {
+		t.Fatalf("expected the oversized turn to be compacted, got empty input")
+	}
+}
+
+func TestSelectInputCutsInsideOversizedRecentTurn(t *testing.T) {
+	est := EstimatorFunc(func(text string) int { return (len(text) + 3) / 4 })
+	// One recent turn bundles many tool results and alone exceeds the budget.
+	// Turn-boundary retention could not fit it; the token budget cuts inside the
+	// turn, dropping its oldest messages and keeping the newest within budget.
+	raw := []Message{
+		{Role: "user", Content: "old goal"},
+		{Role: "assistant", Content: "old answer"},
+		{Role: "user", Content: "current goal"},
+	}
+	for i := 0; i < 10; i++ {
+		raw = append(raw, Message{Role: "tool", Name: "terminal", Content: fmt.Sprintf("result-%d %s", i, strings.Repeat("output ", 200))})
+	}
+	raw = append(raw, Message{Role: "assistant", Content: "final answer"})
+
+	// Budget fits only the last couple of messages, far less than the last turn.
+	target := EstimateMessages(est, raw[len(raw)-2:]) + 5
+	input, tail := SelectInput(raw, est, 6, target)
+
+	if EstimateMessages(est, tail) > target {
+		t.Fatalf("retained tail %d exceeds budget %d", EstimateMessages(est, tail), target)
+	}
+	// The cut landed inside the final turn (which starts at index 2), so some of
+	// that turn's own messages were compacted.
+	if len(input) <= 2 {
+		t.Fatalf("expected the cut inside the oversized turn, compacted only %d messages", len(input))
+	}
+	if tail[len(tail)-1].Content != "final answer" {
+		t.Fatalf("newest message must be retained, got %q", tail[len(tail)-1].Content)
+	}
+}
+
 func TestMergeCompactSummariesLocalKeepsLatestGoal(t *testing.T) {
 	segs := []string{
 		"### Segment 1/2\nCurrent user goal:\n- old goal about alpha.go\nCompleted work:\n- did alpha\nPending work:\n- more alpha\nKey files and functions:\n- alpha.go\nCommands and test results:\n- go test alpha passed\nUser constraints:\n- keep tests\nUncertain facts:\n- none\n",

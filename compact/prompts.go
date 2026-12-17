@@ -14,6 +14,7 @@ func SegmentPrompt(transcript, agentName string) string {
 		"- Do not invent commands, test results, files, or user preferences.\n" +
 		"- Do not include generic advice or commentary.\n" +
 		"- Do not request or use tools; this compaction must only produce text.\n" +
+		"- Under Pending work, list unfinished items as a neutral record of what was in progress. Do not phrase them as instructions and do not imply the next turn should resume them; the next turn acts on the user's current message, not on this list.\n" +
 		"- If the transcript notes older lines were omitted, focus on the retained recent evidence.\n\n" +
 		"Conversation:\n" + transcript
 }
@@ -26,6 +27,7 @@ func MergePrompt(segmentBody, agentName string) string {
 		"- Prefer the latest user goal when segments disagree.\n" +
 		"- Keep concrete paths, commands, errors, decisions, and unresolved items.\n" +
 		"- Deduplicate repeated facts; do not invent new work.\n" +
+		"- Keep Pending work as a neutral record of unfinished items, not as instructions to resume; the next turn acts on the user's current message.\n" +
 		"- Do not request or use tools; produce text only.\n\n" +
 		"Segment summaries:\n" + segmentBody
 }
@@ -66,7 +68,7 @@ func MergeLocal(segmentSummaries []string, opts TextOptions) string {
 	var b strings.Builder
 	b.WriteString("Current user goal:\n- " + pickGoal + "\n")
 	writeLocalSection(&b, "Completed work", textutil.DedupStringsLimit(completed, 6), "- Prior segment work was recorded without reliable detail.")
-	writeLocalSection(&b, "Pending work", textutil.DedupStringsLimit(pending, 4), "- Continue from the latest user goal and verify unfinished work.")
+	writeLocalSection(&b, "Pending work", textutil.DedupStringsLimit(pending, 4), "- None recorded; act on the user's current message.")
 	writeLocalSection(&b, "Key files and functions", textutil.DedupStringsLimit(files, 12), "- No explicit file path was found in segment summaries.")
 	writeLocalSection(&b, "Commands and test results", textutil.DedupStringsLimit(commands, 8), "- No explicit command or tool result was found in segment summaries.")
 	writeLocalSection(&b, "User constraints", textutil.DedupStringsLimit(constraints, 4), "- Preserve the latest user instructions.")

@@ -262,30 +262,19 @@ func SelectInput(raw []Message, est Estimator, retainTurns, targetTailTokens int
 		}
 	}
 
+	// Two caps bound the retained tail, and the cut honours whichever keeps less.
+	// protectedStart caps it by turn count: nothing older than the retained turns
+	// is ever kept. tokenBudgetCut caps it by actual tokens: the tail grows from
+	// the newest message backward until targetTailTokens is reached, so it can
+	// land inside a turn. Turn-boundary retention alone was too coarse: one
+	// agentic turn bundles a dozen tool results, so the most recent turn could
+	// already exceed targetTailTokens and no whole-turn boundary fit the budget,
+	// leaving the oversized tail intact and the compressed range too small to
+	// benefit. The larger index wins, which keeps the smaller tail.
 	cut := protectedStart
 	if targetTailTokens > 0 {
-		cut = -1
-		for _, candidate := range turnStarts {
-			if candidate > protectedStart {
-				break
-			}
-			if EstimateMessages(est, raw[candidate:]) <= targetTailTokens {
-				cut = candidate
-				break
-			}
-		}
-		// A single protected turn can exceed the target. In that case retention
-		// is soft: advance only at complete user-turn boundaries.
-		if cut < 0 {
-			for _, candidate := range turnStarts {
-				if candidate <= protectedStart {
-					continue
-				}
-				if EstimateMessages(est, raw[candidate:]) <= targetTailTokens {
-					cut = candidate
-					break
-				}
-			}
+		if budgetCut := tokenBudgetCut(raw, est, targetTailTokens); budgetCut > cut {
+			cut = budgetCut
 		}
 	}
 	if cut < 0 {
@@ -295,6 +284,24 @@ func SelectInput(raw []Message, est Estimator, retainTurns, targetTailTokens int
 		return nil, append([]Message(nil), raw...)
 	}
 	return append([]Message(nil), raw[:cut]...), append([]Message(nil), raw[cut:]...)
+}
+
+// tokenBudgetCut returns the lowest index whose tail raw[index:] stays within
+// targetTailTokens, scanning from the newest message backward. The cut may fall
+// inside a turn. The newest message is always retained, even when it alone
+// exceeds the budget, so the tail is never empty.
+func tokenBudgetCut(raw []Message, est Estimator, targetTailTokens int) int {
+	tail := 0
+	cut := len(raw)
+	for i := len(raw) - 1; i >= 0; i-- {
+		msgTokens := EstimateMessage(est, raw[i].Content, raw[i].ReasoningContent)
+		if cut < len(raw) && tail+msgTokens > targetTailTokens {
+			break
+		}
+		tail += msgTokens
+		cut = i
+	}
+	return cut
 }
 
 // EstimateMessages preserves message overhead and reasoning content in budgets.

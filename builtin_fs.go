@@ -162,10 +162,11 @@ func handleShell(args map[string]any) (string, error) {
 // TerminalOutputTool snapshots a background terminal task. timeout is the
 // optional wait in seconds. Zero returns the current output. A positive wait
 // returns when the process exits or the wait elapses, and does not kill it.
+// When offset or limit is provided, it returns a JSON ShellBackgroundOutputChunk.
 func TerminalOutputTool() *Tool {
 	return &Tool{
 		Name:         "terminal_output",
-		Description:  "Read output from a background terminal task started with terminal background=true. Pass timeout seconds to wait up to that long. A task that is still running is left running.",
+		Description:  "Read output from a background terminal task started with terminal background=true. Pass timeout seconds to wait up to that long, or pass offset/limit for incremental chunks. A task that is still running is left running.",
 		Category:     CatBuiltin,
 		Source:       "builtin",
 		Permission:   PermApprove,
@@ -174,8 +175,45 @@ func TerminalOutputTool() *Tool {
 		Parameters: map[string]Param{
 			"task_id": {Type: "string", Description: "task_id returned by a background terminal command.", Required: true},
 			"timeout": {Type: "number", Description: "Seconds to wait for the task to exit. 0 or omitted returns the current snapshot and does not kill a running task.", Required: false, Default: 0},
+			"offset":  {Type: "number", Description: "Optional byte offset to read incremental output from as structured JSON.", Required: false},
+			"limit":   {Type: "number", Description: "Optional maximum byte length to return when reading incrementally.", Required: false},
 		},
 		Handler: handleShellOutput,
+	}
+}
+
+// TerminalInputTool writes stdin input (and optional EOF) to a running
+// background terminal task.
+func TerminalInputTool() *Tool {
+	return &Tool{
+		Name:         "terminal_input",
+		Description:  "Send stdin input (and optionally EOF) to a running background terminal task.",
+		Category:     CatBuiltin,
+		Source:       "builtin",
+		Permission:   PermApprove,
+		ShellAware:   false,
+		ParallelSafe: false,
+		Parameters: map[string]Param{
+			"task_id": {Type: "string", Description: "task_id returned by a background terminal command.", Required: true},
+			"input":   {Type: "string", Description: "Input text to write to the background task's stdin (max 64 KiB).", Required: false},
+			"eof":     {Type: "boolean", Description: "Close stdin after writing input. Default false.", Required: false, Default: false},
+		},
+		Handler: handleShellInput,
+	}
+}
+
+// TerminalListTool lists active and recently finished background terminal tasks.
+func TerminalListTool() *Tool {
+	return &Tool{
+		Name:         "terminal_list",
+		Description:  "List active and recent background terminal tasks with their status and byte offsets.",
+		Category:     CatBuiltin,
+		Source:       "builtin",
+		Permission:   PermAuto,
+		ShellAware:   false,
+		ParallelSafe: true,
+		Parameters:   map[string]Param{},
+		Handler:      handleShellList,
 	}
 }
 
@@ -563,6 +601,9 @@ func handleFileWriteWithPolicy(args map[string]any, policy FilesystemPolicy) (st
 	if pathErr != nil {
 		return "", pathErr
 	}
+	if reason, locked := IsWorkspacePathLocked(path); locked {
+		return "", workspacePathLockError(path, reason)
+	}
 	contentBytes := []byte(content)
 	if len(contentBytes) > maxFileWriteBytes {
 		return "", fmt.Errorf("content is too large (%d bytes, max %d)", len(contentBytes), maxFileWriteBytes)
@@ -703,6 +744,9 @@ func handleFileMkdirWithPolicy(args map[string]any, policy FilesystemPolicy) (st
 	path, err := resolveWritePathArg(args, "path", policy)
 	if err != nil {
 		return "", err
+	}
+	if reason, locked := IsWorkspacePathLocked(path); locked {
+		return "", workspacePathLockError(path, reason)
 	}
 	recursive := true
 	if v, ok := args["recursive"].(bool); ok {
@@ -845,6 +889,22 @@ func handleFileMoveWithPolicy(args map[string]any, policy FilesystemPolicy) (str
 	dst, err := resolveWritePathArg(args, "dst", policy)
 	if err != nil {
 		return "", err
+	}
+	if reason, locked := IsWorkspacePathLocked(src); locked {
+		return "", workspacePathLockError(src, reason)
+	}
+	if reason, locked := IsWorkspacePathLocked(dst); locked {
+		return "", workspacePathLockError(dst, reason)
+	}
+	if srcInfo, statErr := os.Lstat(src); statErr == nil && srcInfo.IsDir() {
+		if reason, locked := hasLockedWorkspaceDescendant(src); locked {
+			return "", workspacePathLockError(src, reason)
+		}
+	}
+	if dstInfo, statErr := os.Lstat(dst); statErr == nil && dstInfo.IsDir() {
+		if reason, locked := hasLockedWorkspaceDescendant(dst); locked {
+			return "", workspacePathLockError(dst, reason)
+		}
 	}
 	overwrite := false
 	if v, ok := args["overwrite"].(bool); ok {
@@ -1046,6 +1106,14 @@ func handleFileDeleteWithPolicy(args map[string]any, policy FilesystemPolicy) (s
 	path, err := resolveWritePathArg(args, "path", policy)
 	if err != nil {
 		return "", err
+	}
+	if reason, locked := IsWorkspacePathLocked(path); locked {
+		return "", workspacePathLockError(path, reason)
+	}
+	if info, statErr := os.Lstat(path); statErr == nil && info.IsDir() {
+		if reason, locked := hasLockedWorkspaceDescendant(path); locked {
+			return "", workspacePathLockError(path, reason)
+		}
 	}
 	recursive := false
 	if v, ok := args["recursive"].(bool); ok {
@@ -1283,6 +1351,9 @@ func handleFilePatchWithPolicy(args map[string]any, policy FilesystemPolicy) (st
 	}
 	if pathErr != nil {
 		return "", pathErr
+	}
+	if reason, locked := IsWorkspacePathLocked(path); locked {
+		return "", workspacePathLockError(path, reason)
 	}
 	dryRun := false
 	if v, ok := args["dry_run"].(bool); ok {

@@ -10,6 +10,7 @@ import (
 )
 
 type Guard struct {
+	PathLockChecker    func(path string) (reason string, locked bool)
 	disabledTools      []string
 	blockedActions     map[string][]string
 	text               string
@@ -107,13 +108,29 @@ func (g *Guard) BlockReason(call Call) string {
 	switch name {
 	case "terminal":
 		return g.blockShellReason(StringArg(args, "command"))
-	case "file_write", "file_patch", "file_mkdir", "file_move":
+	case "file_write", "file_patch", "file_mkdir":
 		if g.mutationBlocked() || g.readOnlyExternal {
 			return "the user requested a read-only/no-file-modification task"
+		}
+		if reason := g.blockLockedPathReason(StringArg(args, "path")); reason != "" {
+			return reason
+		}
+	case "file_move":
+		if g.mutationBlocked() || g.readOnlyExternal {
+			return "the user requested a read-only/no-file-modification task"
+		}
+		if reason := g.blockLockedPathReason(StringArg(args, "src")); reason != "" {
+			return reason
+		}
+		if reason := g.blockLockedPathReason(StringArg(args, "dst")); reason != "" {
+			return reason
 		}
 	case "file_delete":
 		if g.noDelete || g.mutationBlocked() {
 			return "the user explicitly disallowed deletion or mutation"
+		}
+		if reason := g.blockLockedPathReason(StringArg(args, "path")); reason != "" {
+			return reason
 		}
 	case "http_request":
 		if g.noHTTPMutation || g.readOnlyExternal {
@@ -169,6 +186,21 @@ func (g *Guard) BlockReason(call Call) string {
 		return "the user requested reading skill instructions without executing the skill"
 	}
 	return ""
+}
+
+func (g *Guard) blockLockedPathReason(path string) string {
+	if g == nil || g.PathLockChecker == nil || strings.TrimSpace(path) == "" {
+		return ""
+	}
+	reason, locked := g.PathLockChecker(path)
+	if !locked {
+		return ""
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Sprintf("workspace path %q is locked", path)
+	}
+	return fmt.Sprintf("workspace path %q is locked: %s", path, reason)
 }
 
 func (g *Guard) blockOpenCLIReason(args map[string]any) string {
@@ -337,9 +369,10 @@ type Call struct {
 
 // Options describes the current turn. Collections are copied on construction.
 type Options struct {
-	DisabledTools  []string
-	BlockedActions map[string][]string
-	RelaxReadOnly  bool
+	DisabledTools   []string
+	BlockedActions  map[string][]string
+	RelaxReadOnly   bool
+	PathLockChecker func(path string) (reason string, locked bool)
 }
 
 func New(text string, opts Options) *Guard {
@@ -347,6 +380,7 @@ func New(text string, opts Options) *Guard {
 	if guard == nil {
 		guard = &Guard{}
 	}
+	guard.PathLockChecker = opts.PathLockChecker
 	guard.disabledTools = append([]string(nil), opts.DisabledTools...)
 	guard.blockedActions = make(map[string][]string, len(opts.BlockedActions))
 	for name, actions := range opts.BlockedActions {

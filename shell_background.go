@@ -2,8 +2,13 @@ package tool
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,26 +18,68 @@ import (
 )
 
 const (
-	shellBackgroundOutputLimit = 10000
-	maxShellBackgroundTasks    = 10
-	shellBackgroundIDPrefix    = "shell-"
+	shellBackgroundOutputLimit        = 10000
+	shellBackgroundMaxRetainedBytes   = 1 << 20
+	shellBackgroundMaxReadChunkLimit  = 256 * 1024
+	shellBackgroundMaxStdinWriteBytes = 64 * 1024
+	maxShellBackgroundTasks           = 10
+	shellBackgroundIDPrefix           = "shell-"
 )
 
-// shellBackgroundTask is one command that returned before it finished.
-// Timeout does not kill it. Output is snapshotted; the on-disk copy is the
-// same buffer the waiter appends to.
-type shellBackgroundTask struct {
-	id       string
-	command  string
-	cmd      *exec.Cmd
-	started  time.Time
-	done     chan struct{}
-	waitErr  error
-	finished time.Time
+// ShellBackgroundTaskSummary describes a background terminal task for host UIs
+// and the terminal_list tool.
+type ShellBackgroundTaskSummary struct {
+	TaskID              string     `json:"task_id"`
+	Command             string     `json:"command"`
+	Workdir             string     `json:"workdir,omitempty"`
+	State               string     `json:"state"`
+	StartedAt           time.Time  `json:"started_at"`
+	FinishedAt          *time.Time `json:"finished_at,omitempty"`
+	ExitCode            *int       `json:"exit_code,omitempty"`
+	TotalBytes          int64      `json:"total_bytes"`
+	RetainedStartOffset int64      `json:"retained_start_offset"`
+}
 
-	mu     sync.Mutex
-	stdout bytes.Buffer
-	stderr bytes.Buffer
+// ShellBackgroundOutputChunk represents an incremental slice of combined
+// stdout/stderr output from a background terminal task.
+type ShellBackgroundOutputChunk struct {
+	TaskID     string `json:"task_id"`
+	Chunk      string `json:"chunk"`
+	Offset     int64  `json:"offset"`
+	NextOffset int64  `json:"next_offset"`
+	Truncated  bool   `json:"truncated"`
+	State      string `json:"state"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+}
+
+// shellBackgroundTask is one command that returned before it finished.
+// Timeout does not kill it. Output is snapshotted and retained in a bounded
+// combined stream so incremental consumers can poll from an offset.
+type shellBackgroundTask struct {
+	id          string
+	seq         int
+	command     string
+	workdir     string
+	cmd         *exec.Cmd
+	startedAt   time.Time
+	done        chan struct{}
+	waitErr     error
+	finishedAt  time.Time
+	exitCode    int
+	hasExitCode bool
+	killed      bool
+
+	stdinMu     sync.Mutex
+	stdin       io.WriteCloser
+	stdinClosed bool
+
+	mu                  sync.Mutex
+	stdout              bytes.Buffer
+	stderr              bytes.Buffer
+	combined            []byte
+	totalBytes          int64
+	retainedStartOffset int64
+	maxRetainedBytes    int
 }
 
 type shellBackgroundRegistry struct {
@@ -52,24 +99,177 @@ func (t *shellBackgroundTask) running() bool {
 	}
 }
 
+func (t *shellBackgroundTask) stateLocked(running bool) string {
+	if running {
+		return "running"
+	}
+	if t.killed {
+		return "killed"
+	}
+	return "exited"
+}
+
+func (t *shellBackgroundTask) appendCombinedLocked(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	maxRetained := t.maxRetainedBytes
+	if maxRetained <= 0 {
+		maxRetained = shellBackgroundMaxRetainedBytes
+	}
+	t.totalBytes += int64(len(p))
+	if len(p) >= maxRetained {
+		drop := len(p) - maxRetained
+		t.combined = append([]byte(nil), p[drop:]...)
+		t.retainedStartOffset = t.totalBytes - int64(len(t.combined))
+		return
+	}
+	t.combined = append(t.combined, p...)
+	if len(t.combined) > maxRetained {
+		drop := len(t.combined) - maxRetained
+		copy(t.combined, t.combined[drop:])
+		t.combined = t.combined[:maxRetained]
+		t.retainedStartOffset += int64(drop)
+	}
+}
+
 func (t *shellBackgroundTask) snapshot() (output string, running bool, exitErr error) {
 	t.mu.Lock()
-	output = formatShellOutput(t.stdout.String(), t.stderr.String(), nil)
-	t.mu.Unlock()
 	running = t.running()
+	output = formatShellOutput(t.stdout.String(), t.stderr.String(), nil)
 	if !running {
 		exitErr = t.waitErr
 		if exitErr != nil {
 			output += fmt.Sprintf("\n[exit code: %v]", exitErr)
 		}
 	}
+	t.mu.Unlock()
 	if len(output) > shellBackgroundOutputLimit {
 		output = output[:shellBackgroundOutputLimit] + "\n... (truncated)"
 	}
 	return output, running, exitErr
 }
 
-func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command string) (*shellBackgroundTask, error) {
+func (t *shellBackgroundTask) summary() ShellBackgroundTaskSummary {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	running := t.running()
+	s := ShellBackgroundTaskSummary{
+		TaskID:              t.id,
+		Command:             t.command,
+		Workdir:             t.workdir,
+		State:               t.stateLocked(running),
+		StartedAt:           t.startedAt,
+		TotalBytes:          t.totalBytes,
+		RetainedStartOffset: t.retainedStartOffset,
+	}
+	if !running {
+		if !t.finishedAt.IsZero() {
+			finished := t.finishedAt
+			s.FinishedAt = &finished
+		}
+		if t.hasExitCode {
+			code := t.exitCode
+			s.ExitCode = &code
+		}
+	}
+	return s
+}
+
+func (t *shellBackgroundTask) readFromOffset(offset int64, limit int) ShellBackgroundOutputChunk {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = shellBackgroundOutputLimit
+	}
+	if limit > shellBackgroundMaxReadChunkLimit {
+		limit = shellBackgroundMaxReadChunkLimit
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	running := t.running()
+	state := t.stateLocked(running)
+	var exitCode *int
+	if !running && t.hasExitCode {
+		code := t.exitCode
+		exitCode = &code
+	}
+
+	headTruncated := false
+	effectiveOffset := offset
+	if effectiveOffset < t.retainedStartOffset {
+		effectiveOffset = t.retainedStartOffset
+		headTruncated = true
+	}
+	if effectiveOffset > t.totalBytes {
+		effectiveOffset = t.totalBytes
+	}
+
+	startIdx := int(effectiveOffset - t.retainedStartOffset)
+	avail := t.combined[startIdx:]
+	tailTruncated := false
+	if len(avail) > limit {
+		avail = avail[:limit]
+		tailTruncated = true
+	}
+	nextOffset := effectiveOffset + int64(len(avail))
+
+	return ShellBackgroundOutputChunk{
+		TaskID:     t.id,
+		Chunk:      string(avail),
+		Offset:     effectiveOffset,
+		NextOffset: nextOffset,
+		Truncated:  headTruncated || tailTruncated,
+		State:      state,
+		ExitCode:   exitCode,
+	}
+}
+
+func (t *shellBackgroundTask) closeStdin() {
+	t.stdinMu.Lock()
+	defer t.stdinMu.Unlock()
+	if t.stdin != nil && !t.stdinClosed {
+		_ = t.stdin.Close()
+		t.stdinClosed = true
+	}
+}
+
+func (t *shellBackgroundTask) writeStdin(input string, eof bool) (int, error) {
+	if len(input) > shellBackgroundMaxStdinWriteBytes {
+		return 0, fmt.Errorf("input exceeds maximum write size (%d bytes)", shellBackgroundMaxStdinWriteBytes)
+	}
+	if !t.running() {
+		return 0, fmt.Errorf("background terminal task %s is not running", t.id)
+	}
+	t.stdinMu.Lock()
+	defer t.stdinMu.Unlock()
+	if !t.running() {
+		return 0, fmt.Errorf("background terminal task %s is not running", t.id)
+	}
+	if t.stdin == nil || t.stdinClosed {
+		return 0, fmt.Errorf("stdin for background terminal task %s is closed", t.id)
+	}
+	written := 0
+	if len(input) > 0 {
+		n, err := io.WriteString(t.stdin, input)
+		written = n
+		if err != nil {
+			return written, fmt.Errorf("write stdin: %w", err)
+		}
+	}
+	if eof {
+		err := t.stdin.Close()
+		t.stdinClosed = true
+		if err != nil && !errors.Is(err, os.ErrClosed) {
+			return written, fmt.Errorf("close stdin: %w", err)
+		}
+	}
+	return written, nil
+}
+
+func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) (*shellBackgroundTask, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	running := 0
@@ -81,28 +281,51 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command string) (*shellBa
 	if running >= maxShellBackgroundTasks {
 		return nil, fmt.Errorf("too many background terminal tasks (max %d)", maxShellBackgroundTasks)
 	}
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("attach stdin pipe: %w", err)
+	}
 	r.seq++
 	task := &shellBackgroundTask{
-		id:      shellBackgroundIDPrefix + strconv.Itoa(r.seq),
-		command: command,
-		cmd:     cmd,
-		started: time.Now(),
-		done:    make(chan struct{}),
+		id:               shellBackgroundIDPrefix + strconv.Itoa(r.seq),
+		seq:              r.seq,
+		command:          command,
+		workdir:          workdir,
+		cmd:              cmd,
+		startedAt:        time.Now(),
+		done:             make(chan struct{}),
+		stdin:            stdinPipe,
+		maxRetainedBytes: shellBackgroundMaxRetainedBytes,
 	}
-	stdout := &lockedBuffer{buf: &task.stdout, mu: &task.mu}
-	stderr := &lockedBuffer{buf: &task.stderr, mu: &task.mu}
+	stdout := &lockedBuffer{task: task, buf: &task.stdout, mu: &task.mu}
+	stderr := &lockedBuffer{task: task, buf: &task.stderr, mu: &task.mu}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	configureShellProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
 		return nil, err
 	}
 	r.tasks[task.id] = task
 	go func() {
 		err := cmd.Wait()
+		task.closeStdin()
 		task.mu.Lock()
 		task.waitErr = err
-		task.finished = time.Now()
+		task.finishedAt = time.Now()
+		if err == nil {
+			task.hasExitCode = true
+			task.exitCode = 0
+		} else {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				task.hasExitCode = true
+				task.exitCode = exitErr.ExitCode()
+			} else if cmd.ProcessState != nil {
+				task.hasExitCode = true
+				task.exitCode = cmd.ProcessState.ExitCode()
+			}
+		}
 		task.mu.Unlock()
 		close(task.done)
 	}()
@@ -119,15 +342,50 @@ func (r *shellBackgroundRegistry) get(id string) (*shellBackgroundTask, error) {
 	return task, nil
 }
 
-// lockedBuffer serializes writes from the process with snapshot reads.
+func (r *shellBackgroundRegistry) list() []ShellBackgroundTaskSummary {
+	r.mu.Lock()
+	tasks := make([]*shellBackgroundTask, 0, len(r.tasks))
+	for _, task := range r.tasks {
+		tasks = append(tasks, task)
+	}
+	r.mu.Unlock()
+
+	sort.Slice(tasks, func(i, j int) bool {
+		return tasks[i].seq < tasks[j].seq
+	})
+	summaries := make([]ShellBackgroundTaskSummary, 0, len(tasks))
+	for _, task := range tasks {
+		summaries = append(summaries, task.summary())
+	}
+	return summaries
+}
+
+// lockedBuffer serializes writes from the process with snapshot and offset reads.
 type lockedBuffer struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
+	task *shellBackgroundTask
+	mu   *sync.Mutex
+	buf  *bytes.Buffer
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.task != nil {
+		b.task.appendCombinedLocked(p)
+		maxRetained := b.task.maxRetainedBytes
+		if maxRetained <= 0 {
+			maxRetained = shellBackgroundMaxRetainedBytes
+		}
+		if b.buf.Len() < maxRetained {
+			remain := maxRetained - b.buf.Len()
+			if len(p) > remain {
+				_, _ = b.buf.Write(p[:remain])
+			} else {
+				_, _ = b.buf.Write(p)
+			}
+		}
+		return len(p), nil
+	}
 	return b.buf.Write(p)
 }
 
@@ -157,6 +415,29 @@ func shellBoolArg(args map[string]any, key string) bool {
 	return false
 }
 
+func shellInt64Arg(args map[string]any, key string) (int64, bool) {
+	if args == nil {
+		return 0, false
+	}
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case float64:
+		return int64(v), true
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 func shellBackgroundStart(snapshot *sandbox.Snapshot, args map[string]any, command, fullCommand, workdir string, env map[string]string) (string, error) {
 	var cmd *exec.Cmd
 	var err error
@@ -167,7 +448,7 @@ func shellBackgroundStart(snapshot *sandbox.Snapshot, args map[string]any, comma
 	if err != nil {
 		return "", err
 	}
-	task, err := shellBackground.start(cmd, command)
+	task, err := shellBackground.start(cmd, command, workdir)
 	if err != nil {
 		return "", err
 	}
@@ -198,15 +479,17 @@ func shellBackgroundWait(id string, waitSeconds int) (string, error) {
 	return fmt.Sprintf("task_id=%s\nstate=%s\n%s", task.id, state, output), nil
 }
 
-func shellBackgroundKill(id string) (string, error) {
-	task, err := shellBackground.get(id)
-	if err != nil {
-		return "", err
-	}
+func killTaskInternal(task *shellBackgroundTask) (wasRunning bool) {
 	if !task.running() {
-		output, _, _ := task.snapshot()
-		return fmt.Sprintf("task_id=%s\nstate=exited\n%s", task.id, output), nil
+		task.closeStdin()
+		return false
 	}
+	task.mu.Lock()
+	task.killed = true
+	task.mu.Unlock()
+	// Signal/kill the child before closing stdin: if writeStdin is blocked in
+	// io.WriteString holding stdinMu on a full pipe, killing the process closes
+	// the read end and unblocks the writer so closeStdin will not deadlock.
 	signalShellTerm(task.cmd)
 	select {
 	case <-task.done:
@@ -214,8 +497,54 @@ func shellBackgroundKill(id string) (string, error) {
 		killShellProcessGroup(task.cmd)
 		<-task.done
 	}
+	task.closeStdin()
+	return true
+}
+
+func shellBackgroundKill(id string) (string, error) {
+	task, err := shellBackground.get(id)
+	if err != nil {
+		return "", err
+	}
+	wasRunning := killTaskInternal(task)
 	output, _, _ := task.snapshot()
+	if !wasRunning {
+		return fmt.Sprintf("task_id=%s\nstate=exited\n%s", task.id, output), nil
+	}
 	return fmt.Sprintf("task_id=%s\nstate=killed\n%s", task.id, output), nil
+}
+
+// ShellBackgroundList returns summaries of all tracked background terminal tasks.
+func ShellBackgroundList() []ShellBackgroundTaskSummary {
+	return shellBackground.list()
+}
+
+// ShellBackgroundOutput reads an incremental chunk from a background terminal task.
+func ShellBackgroundOutput(taskID string, offset int64, limit int) (ShellBackgroundOutputChunk, error) {
+	task, err := shellBackground.get(taskID)
+	if err != nil {
+		return ShellBackgroundOutputChunk{}, err
+	}
+	return task.readFromOffset(offset, limit), nil
+}
+
+// ShellBackgroundWriteInput writes input (and optional EOF) to a running task's stdin.
+func ShellBackgroundWriteInput(taskID string, input string, eof bool) (int, error) {
+	task, err := shellBackground.get(taskID)
+	if err != nil {
+		return 0, err
+	}
+	return task.writeStdin(input, eof)
+}
+
+// ShellBackgroundKill stops a running background terminal task.
+func ShellBackgroundKill(taskID string) error {
+	task, err := shellBackground.get(taskID)
+	if err != nil {
+		return err
+	}
+	killTaskInternal(task)
+	return nil
 }
 
 func handleShellOutput(args map[string]any) (string, error) {
@@ -223,7 +552,56 @@ func handleShellOutput(args map[string]any) (string, error) {
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("task_id is required")
 	}
-	return shellBackgroundWait(id, shellOutputWaitArg(args))
+	offset, hasOffset := shellInt64Arg(args, "offset")
+	limitVal, hasLimit := shellInt64Arg(args, "limit")
+	if !hasOffset && !hasLimit {
+		return shellBackgroundWait(id, shellOutputWaitArg(args))
+	}
+	task, err := shellBackground.get(id)
+	if err != nil {
+		return "", err
+	}
+	if waitSeconds := shellOutputWaitArg(args); waitSeconds > 0 {
+		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
+		defer timer.Stop()
+		select {
+		case <-task.done:
+		case <-timer.C:
+		}
+	}
+	if limitVal < 0 {
+		limitVal = 0
+	}
+	if limitVal > shellBackgroundMaxReadChunkLimit {
+		limitVal = shellBackgroundMaxReadChunkLimit
+	}
+	chunk := task.readFromOffset(offset, int(limitVal))
+	return prettyStructuredValue(chunk)
+}
+
+func handleShellInput(args map[string]any) (string, error) {
+	id, _ := args["task_id"].(string)
+	if strings.TrimSpace(id) == "" {
+		return "", fmt.Errorf("task_id is required")
+	}
+	input, _ := args["input"].(string)
+	eof := shellBoolArg(args, "eof")
+	if input == "" && !eof {
+		return "", fmt.Errorf("input or eof=true is required")
+	}
+	written, err := ShellBackgroundWriteInput(id, input, eof)
+	if err != nil {
+		return "", err
+	}
+	return prettyStructuredValue(map[string]any{
+		"task_id":       strings.TrimSpace(id),
+		"bytes_written": written,
+		"eof":           eof,
+	})
+}
+
+func handleShellList(args map[string]any) (string, error) {
+	return prettyStructuredValue(ShellBackgroundList())
 }
 
 func handleShellKill(args map[string]any) (string, error) {
@@ -249,6 +627,9 @@ func resetShellBackgroundTasks() {
 			case <-task.done:
 			case <-time.After(2 * time.Second):
 			}
+		}
+		if !task.running() {
+			task.closeStdin()
 		}
 	}
 }

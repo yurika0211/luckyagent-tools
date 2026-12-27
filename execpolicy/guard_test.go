@@ -106,3 +106,36 @@ func TestToolExecutionGuardBlocksAutonomySpawnOnReadOnlyList(t *testing.T) {
 		t.Fatalf("autonomy status should remain allowed, got %q", reason)
 	}
 }
+
+func TestToolExecutionGuardBlocksLockedWorkspacePaths(t *testing.T) {
+	guard := New("", Options{
+		PathLockChecker: func(path string) (string, bool) {
+			if strings.Contains(path, "protected") {
+				return "frozen for release", true
+			}
+			return "", false
+		},
+	})
+
+	blockedCalls := []Call{
+		{Name: "file_write", Arguments: `{"path":"protected/app.go","content":"x"}`},
+		{Name: "file_patch", Arguments: `{"path":"protected/app.go","match":"a","replace":"b"}`},
+		{Name: "file_mkdir", Arguments: `{"path":"protected/sub"}`},
+		{Name: "file_delete", Arguments: `{"path":"protected/app.go"}`},
+		{Name: "file_move", Arguments: `{"src":"protected/app.go","dst":"tmp/app.go"}`},
+		{Name: "file_move", Arguments: `{"src":"tmp/app.go","dst":"protected/app.go"}`},
+	}
+	for _, call := range blockedCalls {
+		msg, blocked := guard.BlockMessage(call)
+		if !blocked || !strings.Contains(msg, "frozen for release") {
+			t.Fatalf("expected %s (%s) to be blocked with lock reason, got blocked=%t msg=%q", call.Name, call.Arguments, blocked, msg)
+		}
+	}
+
+	if msg, blocked := guard.BlockMessage(Call{Name: "file_read", Arguments: `{"path":"protected/app.go"}`}); blocked {
+		t.Fatalf("file_read should remain allowed on locked path, got %q", msg)
+	}
+	if msg, blocked := guard.BlockMessage(Call{Name: "file_write", Arguments: `{"path":"scratch/note.txt","content":"ok"}`}); blocked {
+		t.Fatalf("unlocked file_write should be allowed, got %q", msg)
+	}
+}

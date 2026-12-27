@@ -289,6 +289,25 @@ func (sb *SkillSandbox) ExecuteWithContext(ctx context.Context, toolName string,
 		panicked bool
 	}
 
+	timeout := sb.config.MaxExecutionTime
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	run, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stopped := func() (string, error) {
+		sb.stopTracked()
+		message := "execution timed out"
+		if ctx.Err() != nil {
+			message = "context cancelled"
+		}
+		return "", &SandboxError{ToolName: toolName, Timeout: true, Message: message}
+	}
+	// A pre-cancelled invocation still owns any children already tracked by
+	// this sandbox. Stop them without scheduling a handler.
+	if run.Err() != nil {
+		return stopped()
+	}
 	done := make(chan outcome, 1)
 
 	go func() {
@@ -298,24 +317,24 @@ func (sb *SkillSandbox) ExecuteWithContext(ctx context.Context, toolName string,
 			}
 		}()
 
+		// Cancellation can also happen while this worker is queued.
+		if run.Err() != nil {
+			return
+		}
 		res, execErr := t.Handler(args)
 		done <- outcome{result: res, err: execErr}
 	}()
 
-	timeout := sb.config.MaxExecutionTime
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-
 	var o outcome
 	select {
 	case o = <-done:
-	case <-ctx.Done():
-		sb.stopTracked()
-		return "", &SandboxError{ToolName: toolName, Timeout: true, Message: "context cancelled"}
-	case <-time.After(timeout):
-		sb.stopTracked()
-		return "", &SandboxError{ToolName: toolName, Timeout: true, Message: "execution timed out"}
+		// Both channels can be ready. Never publish or audit a cancelled
+		// completion as a successful call.
+		if run.Err() != nil {
+			return stopped()
+		}
+	case <-run.Done():
+		return stopped()
 	}
 
 	duration := time.Since(start)

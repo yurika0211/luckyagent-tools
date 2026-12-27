@@ -140,7 +140,7 @@ func TerminalTool(policies ...FilesystemPolicy) *Tool {
 			"command":    {Type: "string", Description: "Concrete terminal command to run. Prefer precise inspection or execution commands over exploratory one-liners.", Required: true},
 			"timeout":    {Type: "number", Description: "Foreground wait in seconds (default 120, max 900). Use background=true for long builds and tests. Waits longer than 900s are clamped. Ignored when background is true: a background command is not killed on timeout.", Required: false, Default: defaultShellTimeout},
 			"workdir":    {Type: "string", Description: "Optional working directory. Use when the command must run in a specific project or subdirectory.", Required: false},
-			"background": {Type: "boolean", Description: "When true, start the command and return task_id immediately. The process keeps running. Read it with terminal_output and stop it with terminal_kill. Default false.", Required: false, Default: false},
+			"background": {Type: "boolean", Description: "Use true for long or blocking work. Returns task_id immediately. OpenUI shows progress on demand. Stop with terminal_kill. Default false.", Required: false, Default: false},
 		},
 		// A nil snapshot used to reach handleShellWithPolicy through Handler.
 		// RequiresContext makes Call and CallDetailed refuse before that.
@@ -149,7 +149,7 @@ func TerminalTool(policies ...FilesystemPolicy) *Tool {
 			return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
-			out, err := handleShellWithPolicy(exec.Sandbox, args, policy)
+			out, err := handleSessionShell(exec.Sandbox, args, policy, TerminalSession(exec.SessionID))
 			return ToolCallResult{Output: out}, err
 		},
 	}
@@ -160,13 +160,13 @@ func handleShell(args map[string]any) (string, error) {
 }
 
 // TerminalOutputTool snapshots a background terminal task. timeout is the
-// optional wait in seconds. Zero returns the current output. A positive wait
+// optional wait in seconds. Zero returns current status. A positive wait
 // returns when the process exits or the wait elapses, and does not kill it.
 // When offset or limit is provided, it returns a JSON ShellBackgroundOutputChunk.
 func TerminalOutputTool() *Tool {
 	return &Tool{
 		Name:         "terminal_output",
-		Description:  "Read output from a background terminal task started with terminal background=true. Pass timeout seconds to wait up to that long, or pass offset/limit for incremental chunks. A task that is still running is left running.",
+		Description:  "Check background terminal status only when needed for a decision. Default: status only. For diagnostics pass offset and limit (max 4096 bytes), resume at next_offset. Never poll for progress.",
 		Category:     CatBuiltin,
 		Source:       "builtin",
 		Permission:   PermApprove,
@@ -174,11 +174,12 @@ func TerminalOutputTool() *Tool {
 		ParallelSafe: true,
 		Parameters: map[string]Param{
 			"task_id": {Type: "string", Description: "task_id returned by a background terminal command.", Required: true},
-			"timeout": {Type: "number", Description: "Seconds to wait for the task to exit. 0 or omitted returns the current snapshot and does not kill a running task.", Required: false, Default: 0},
+			"timeout": {Type: "number", Description: "Wait at most 30 seconds. Zero or omitted returns status immediately. Never kills the process.", Required: false, Default: 0},
 			"offset":  {Type: "number", Description: "Optional byte offset to read incremental output from as structured JSON.", Required: false},
 			"limit":   {Type: "number", Description: "Optional maximum byte length to return when reading incrementally.", Required: false},
 		},
-		Handler: handleShellOutput,
+		Handler:                handleShellOutput,
+		ContextDetailedHandler: sessionTerminalHandler(TerminalSession.handleOutput),
 	}
 }
 
@@ -198,22 +199,24 @@ func TerminalInputTool() *Tool {
 			"input":   {Type: "string", Description: "Input text to write to the background task's stdin (max 64 KiB).", Required: false},
 			"eof":     {Type: "boolean", Description: "Close stdin after writing input. Default false.", Required: false, Default: false},
 		},
-		Handler: handleShellInput,
+		Handler:                handleShellInput,
+		ContextDetailedHandler: sessionTerminalHandler(TerminalSession.handleInput),
 	}
 }
 
 // TerminalListTool lists active and recently finished background terminal tasks.
 func TerminalListTool() *Tool {
 	return &Tool{
-		Name:         "terminal_list",
-		Description:  "List active and recent background terminal tasks with their status and byte offsets.",
-		Category:     CatBuiltin,
-		Source:       "builtin",
-		Permission:   PermAuto,
-		ShellAware:   false,
-		ParallelSafe: true,
-		Parameters:   map[string]Param{},
-		Handler:      handleShellList,
+		Name:                   "terminal_list",
+		Description:            "List active and recent background terminal tasks with their status and byte offsets.",
+		Category:               CatBuiltin,
+		Source:                 "builtin",
+		Permission:             PermAuto,
+		ShellAware:             false,
+		ParallelSafe:           true,
+		Parameters:             map[string]Param{},
+		Handler:                handleShellList,
+		ContextDetailedHandler: sessionTerminalHandler(TerminalSession.handleList),
 	}
 }
 
@@ -231,7 +234,8 @@ func TerminalKillTool() *Tool {
 		Parameters: map[string]Param{
 			"task_id": {Type: "string", Description: "task_id returned by a background terminal command.", Required: true},
 		},
-		Handler: handleShellKill,
+		Handler:                handleShellKill,
+		ContextDetailedHandler: sessionTerminalHandler(TerminalSession.handleKill),
 	}
 }
 
@@ -240,6 +244,10 @@ func handleShellWithSandbox(snapshot *sandbox.Snapshot, args map[string]any) (st
 }
 
 func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, policy FilesystemPolicy) (string, error) {
+	return handleSessionShell(snapshot, args, policy, "")
+}
+
+func handleSessionShell(snapshot *sandbox.Snapshot, args map[string]any, policy FilesystemPolicy, session TerminalSession) (string, error) {
 	command, ok := args["command"].(string)
 	if !ok {
 		return "", fmt.Errorf("command is required")
@@ -302,7 +310,7 @@ func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, poli
 	}
 
 	if background {
-		return shellBackgroundStart(snapshot, args, command, fullCommand, workdir, env)
+		return shellBackgroundStart(snapshot, session, command, fullCommand, workdir, env)
 	}
 
 	ctx := time.Duration(timeout) * time.Second

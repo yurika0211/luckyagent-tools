@@ -240,6 +240,7 @@ func ToOpenAIName(name string) string {
 type Registry struct {
 	mu       sync.RWMutex
 	tools    map[string]*Tool
+	aliases  map[string]map[string]struct{}
 	permConf map[string]PermissionLevel // 工具权限覆盖配置
 }
 
@@ -257,6 +258,7 @@ func (r *Registry) Register(tool *Tool) {
 	defer r.mu.Unlock()
 	tool.Enabled = true
 	r.tools[tool.Name] = tool
+	r.indexAliasLocked(tool.Name)
 }
 
 // ReplaceCategory publishes a complete external catalog atomically. A name
@@ -284,6 +286,7 @@ func (r *Registry) ReplaceCategory(category Category, tools []*Tool) error {
 	for name, t := range r.tools {
 		if t.Category == category {
 			delete(r.tools, name)
+			r.removeAliasLocked(name)
 			if next[name] == nil {
 				delete(r.permConf, name)
 			}
@@ -291,6 +294,7 @@ func (r *Registry) ReplaceCategory(category Category, tools []*Tool) error {
 	}
 	for name, t := range next {
 		r.tools[name] = t
+		r.indexAliasLocked(name)
 	}
 	return nil
 }
@@ -302,11 +306,12 @@ func (r *Registry) Unregister(name string) {
 	_, canonical, ok := r.lookupToolLocked(name)
 	if ok {
 		delete(r.tools, canonical)
+		r.removeAliasLocked(canonical)
 		delete(r.permConf, canonical)
 	}
 }
 
-// Get 获取工具。name 可以是内部注册名，也可以是模型侧的 OpenAI 兼容名。
+// Get 获取工具。内部注册名优先，未命中时仅解析唯一的 OpenAI 兼容别名。
 func (r *Registry) Get(name string) (*Tool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -506,23 +511,46 @@ func (r *Registry) CallDetailedWithShellExecutionContext(name string, args map[s
 	return ToolCallResult{Output: out}, err
 }
 
+// Keep aliases in the same write transaction as tools. Only names are
+// indexed. Enabled, permission and other policy state remain live.
+func (r *Registry) indexAliasLocked(name string) {
+	wire := toOpenAIName(name)
+	if wire == name {
+		return
+	}
+	if r.aliases == nil {
+		r.aliases = make(map[string]map[string]struct{})
+	}
+	if r.aliases[wire] == nil {
+		r.aliases[wire] = make(map[string]struct{})
+	}
+	r.aliases[wire][name] = struct{}{}
+}
+
+func (r *Registry) removeAliasLocked(name string) {
+	wire := toOpenAIName(name)
+	if wire == name {
+		return
+	}
+	delete(r.aliases[wire], name)
+	if len(r.aliases[wire]) == 0 {
+		delete(r.aliases, wire)
+	}
+}
+
 func (r *Registry) lookupToolLocked(name string) (*Tool, string, bool) {
 	if t, ok := r.tools[name]; ok {
 		return t, name, true
 	}
-
-	keys := make([]string, 0, len(r.tools))
-	for toolName := range r.tools {
-		keys = append(keys, toolName)
-	}
-	sort.Strings(keys)
-
-	for _, toolName := range keys {
-		if toOpenAIName(toolName) == name {
-			return r.tools[toolName], toolName, true
+	// An ambiguous wire alias must not silently select the lexically first
+	// handler or borrow its permission override. Exact names still win above.
+	owners := r.aliases[name]
+	if len(owners) == 1 {
+		for canonical := range owners {
+			t, ok := r.tools[canonical]
+			return t, canonical, ok
 		}
 	}
-
 	return nil, name, false
 }
 

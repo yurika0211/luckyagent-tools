@@ -2,6 +2,7 @@ package tool
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -438,7 +439,7 @@ func shellInt64Arg(args map[string]any, key string) (int64, bool) {
 	return 0, false
 }
 
-func shellBackgroundStart(snapshot *sandbox.Snapshot, args map[string]any, command, fullCommand, workdir string, env map[string]string) (string, error) {
+func shellBackgroundStart(ctx context.Context, snapshot *sandbox.Snapshot, args map[string]any, command, fullCommand, workdir string, env map[string]string) (string, error) {
 	var cmd *exec.Cmd
 	var err error
 	if !sandboxModeCanStartProcess(snapshot) {
@@ -448,9 +449,20 @@ func shellBackgroundStart(snapshot *sandbox.Snapshot, args map[string]any, comma
 	if err != nil {
 		return "", err
 	}
+	scope, _ := ctx.Value(delegateShellKey{}).(*delegateShellScope)
+	if scope != nil {
+		scope.mu.Lock()
+		defer scope.mu.Unlock()
+		if scope.closed || scope.ctx.Err() != nil {
+			return "", context.Canceled
+		}
+	}
 	task, err := shellBackground.start(cmd, command, workdir)
 	if err != nil {
 		return "", err
+	}
+	if scope != nil {
+		scope.trackLocked(task)
 	}
 	return fmt.Sprintf("task_id=%s\nbackground terminal started\ncommand: %s", task.id, command), nil
 }

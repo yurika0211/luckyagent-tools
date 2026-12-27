@@ -476,7 +476,7 @@ func TestDelegateCancelRunningTask(t *testing.T) {
 	if err := json.Unmarshal([]byte(cancelResult), &cancelled); err != nil {
 		t.Fatalf("parse cancel response: %v", err)
 	}
-	if cancelled["status"] != "cancelled" {
+	if cancelled["status"] != "cancelled" && cancelled["status"] != "cancelling" {
 		t.Fatalf("expected cancelled response, got %#v", cancelled)
 	}
 

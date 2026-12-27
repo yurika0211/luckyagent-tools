@@ -6,13 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-
-	"github.com/yurika0211/luckyagent-tools/sandbox"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 const (
@@ -553,7 +552,10 @@ func runOpenCLI(ctx context.Context, command string, args []string, maxChars int
 		}
 		workDir = resolvedWorkDir
 	}
-	cmd := exec.CommandContext(ctx, command, args...)
+	cmd, err := sandbox.HostCommand(ctx, append([]string{command}, args...)...)
+	if err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
 	}
@@ -561,7 +563,7 @@ func runOpenCLI(ctx context.Context, command string, args []string, maxChars int
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stdout
 
-	err := cmd.Run()
+	err = cmd.Run()
 	output := normalizeOpenCLIOutput(stdout.String())
 	if err != nil {
 		if output != "" {

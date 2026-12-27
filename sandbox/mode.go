@@ -78,6 +78,9 @@ func NewManager(home string) (*Manager, error) {
 	if home == "" {
 		return nil, errors.New("sandbox home is required")
 	}
+	if pinned := privateHome.Load(); pinned != nil && *pinned != filepath.Clean(home) {
+		return nil, ErrStorage
+	}
 	path := filepath.Join(home, "runtime", "security_mode.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create sandbox runtime directory: %w", err)
@@ -349,6 +352,9 @@ func PrepareWithLimits(mode Mode, root string, limits CopyLimits) (*Snapshot, er
 	if mode == ModeDev {
 		return &Snapshot{Mode: ModeDev, OriginalRoot: root, Root: root}, nil
 	}
+	if err := checkWorkspace(root); err != nil {
+		return nil, err
+	}
 	info, err := os.Stat(root)
 	if err != nil {
 		return nil, fmt.Errorf("stat sandbox source %s: %w", root, err)
@@ -531,17 +537,23 @@ func (s *Snapshot) command(ctx context.Context, command, workdir string, env map
 		ctx = context.Background()
 	}
 	if s == nil || s.Mode == ModeDev {
-		cmd := exec.CommandContext(ctx, "sh", "-c", command)
+		cmd, err := HostCommand(ctx, "sh", "-c", command)
+		if err != nil {
+			return nil, err
+		}
 		if workdir != "" {
 			cmd.Dir = workdir
 		}
 		if ephemeral {
-			cmd.Env = append(os.Environ(), envPairs(env)...)
+			cmd.Env = append(cmd.Environ(), envPairs(env)...)
 		}
 		return cmd, nil
 	}
 	if runtime.GOOS == "windows" {
 		return nil, errors.New("restricted sandbox requires bubblewrap on a Linux host")
+	}
+	if err := checkWorkspace(s.Root); err != nil {
+		return nil, err
 	}
 	if err := requireProbe(s); err != nil {
 		return nil, err

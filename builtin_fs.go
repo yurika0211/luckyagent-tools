@@ -1709,6 +1709,12 @@ func handleFileListWithPolicy(args map[string]any, policy FilesystemPolicy) (str
 				truncated = true
 				return stopWalk
 			}
+			if sandbox.CheckStorage(walkPath, false) != nil {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			rel, _ := filepath.Rel(path, walkPath)
 			if info.IsDir() {
 				b.WriteString(fmt.Sprintf("  📁 %s/\n", rel))
@@ -1727,6 +1733,9 @@ func handleFileListWithPolicy(args map[string]any, policy FilesystemPolicy) (str
 			return "", filesystemPathError("read directory", path, err)
 		}
 		for _, entry := range entries {
+			if sandbox.CheckStorage(filepath.Join(path, entry.Name()), false) != nil {
+				continue
+			}
 			if entryCount >= maxEntries {
 				truncated = true
 				break
@@ -1851,6 +1860,9 @@ func validateSandbox(cleanPath string) error {
 func validateSandboxForOperation(cleanPath string, op filesystemOperation, policy FilesystemPolicy) error {
 	if cleanPath == "/dev/null" || strings.EqualFold(cleanPath, os.DevNull) {
 		return nil
+	}
+	if sandbox.CheckStorage(cleanPath, op != filesystemRead) != nil || sandbox.CheckStorage(resolveFilesystemAncestors(cleanPath), op != filesystemRead) != nil {
+		return sandbox.ErrStorage
 	}
 	absPath := normalizeFilesystemCandidate(cleanPath)
 	lexicalPath := normalizeSandboxPath(absoluteFilesystemPath(cleanPath))

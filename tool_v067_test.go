@@ -98,10 +98,18 @@ func TestFormatEntries(t *testing.T) {
 
 // TestParseDDGLiteHTML 测试 parseDDGLiteHTML 函数
 func TestParseDDGLiteHTML(t *testing.T) {
-	html := `<html><body><div class="result"><h3><a href="https://example.com">Test</a></h3><p>Snippet</p></div></body></html>`
-	result := parseDDGLiteHTML(html, 5)
-	// 验证解析结果
-	_ = result
+	const html = `<a class="result__a" href="https://example.com/one">First <b>result</b></a><a class="result__snippet">One <b>snippet</b></a><a class="result__a" href="https://example.com/two">Second</a>`
+	const header = "Results (DDG Lite):\n\n"
+	want := header + "1. First result\n   https://example.com/one\n   One snippet\n\n"
+	if got := parseDDGLiteHTML(html, 1); got != want {
+		t.Fatalf("limit 1: %q", got)
+	}
+	if got := parseDDGLiteHTML(html, 5); got != want+"2. Second\n   https://example.com/two\n\n" {
+		t.Fatalf("missing snippet: %q", got)
+	}
+	if got := parseDDGLiteHTML("<a broken", 5); got != header {
+		t.Fatalf("malformed: %q", got)
+	}
 }
 
 // TestStripHTMLTags 测试 stripHTMLTags 函数

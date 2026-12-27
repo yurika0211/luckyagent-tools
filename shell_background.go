@@ -23,6 +23,9 @@ const (
 	shellBackgroundMaxReadChunkLimit  = 256 * 1024
 	shellBackgroundMaxStdinWriteBytes = 64 * 1024
 	maxShellBackgroundTasks           = 10
+	shellHistoryCount                 = 32
+	shellHistoryBytes                 = 48 << 20
+	shellHistoryTTL                   = time.Hour
 	shellBackgroundIDPrefix           = "shell-"
 )
 
@@ -77,6 +80,7 @@ type shellBackgroundTask struct {
 	stdout              bytes.Buffer
 	stderr              bytes.Buffer
 	combined            []byte
+	combinedHead        int
 	totalBytes          int64
 	retainedStartOffset int64
 	maxRetainedBytes    int
@@ -113,24 +117,45 @@ func (t *shellBackgroundTask) appendCombinedLocked(p []byte) {
 	if len(p) == 0 {
 		return
 	}
-	maxRetained := t.maxRetainedBytes
-	if maxRetained <= 0 {
-		maxRetained = shellBackgroundMaxRetainedBytes
+	limit := t.maxRetainedBytes
+	if limit <= 0 {
+		limit = shellBackgroundMaxRetainedBytes
 	}
 	t.totalBytes += int64(len(p))
-	if len(p) >= maxRetained {
-		drop := len(p) - maxRetained
-		t.combined = append([]byte(nil), p[drop:]...)
-		t.retainedStartOffset = t.totalBytes - int64(len(t.combined))
-		return
+	if len(p) >= limit {
+		t.combined = append(t.combined[:0], p[len(p)-limit:]...)
+		t.combinedHead = 0
+	} else {
+		// Grow only until the window is full. Thereafter overwrite the oldest
+		// bytes, moving the head instead of shifting up to 1 MiB per write.
+		if len(t.combined) == 0 {
+			t.combinedHead = 0
+		}
+		n := min(len(p), limit-len(t.combined))
+		t.combined = append(t.combined, p[:n]...)
+		p = p[n:]
+		if len(p) > 0 {
+			copied := copy(t.combined[t.combinedHead:], p)
+			copy(t.combined, p[copied:])
+			t.combinedHead = (t.combinedHead + len(p)) % limit
+		}
 	}
-	t.combined = append(t.combined, p...)
-	if len(t.combined) > maxRetained {
-		drop := len(t.combined) - maxRetained
-		copy(t.combined, t.combined[drop:])
-		t.combined = t.combined[:maxRetained]
-		t.retainedStartOffset += int64(drop)
+	t.retainedStartOffset = t.totalBytes - int64(len(t.combined))
+}
+
+func (t *shellBackgroundTask) combinedSliceLocked(start, n int) string {
+	if n == 0 {
+		return ""
 	}
+	at := (t.combinedHead + start) % len(t.combined)
+	if at+n <= len(t.combined) {
+		return string(t.combined[at : at+n])
+	}
+	var b strings.Builder
+	b.Grow(n)
+	b.Write(t.combined[at:])
+	b.Write(t.combined[:n-(len(t.combined)-at)])
+	return b.String()
 }
 
 func (t *shellBackgroundTask) snapshot() (output string, running bool, exitErr error) {
@@ -208,17 +233,14 @@ func (t *shellBackgroundTask) readFromOffset(offset int64, limit int) ShellBackg
 	}
 
 	startIdx := int(effectiveOffset - t.retainedStartOffset)
-	avail := t.combined[startIdx:]
-	tailTruncated := false
-	if len(avail) > limit {
-		avail = avail[:limit]
-		tailTruncated = true
-	}
-	nextOffset := effectiveOffset + int64(len(avail))
-
+	available := len(t.combined) - startIdx
+	n := min(available, limit)
+	chunk := t.combinedSliceLocked(startIdx, n)
+	tailTruncated := n < available
+	nextOffset := effectiveOffset + int64(n)
 	return ShellBackgroundOutputChunk{
 		TaskID:     t.id,
-		Chunk:      string(avail),
+		Chunk:      chunk,
 		Offset:     effectiveOffset,
 		NextOffset: nextOffset,
 		Truncated:  headTruncated || tailTruncated,
@@ -269,9 +291,43 @@ func (t *shellBackgroundTask) writeStdin(input string, eof bool) (int, error) {
 	return written, nil
 }
 
+// pruneLocked bounds finished history independently of the live process
+// limit. A closed done channel publishes the completion time.
+// Readers already holding a task pointer may finish their operation.
+func (r *shellBackgroundRegistry) pruneLocked(now time.Time) {
+	var finished []*shellBackgroundTask
+	for _, t := range r.tasks {
+		if t.running() {
+			continue
+		}
+		if now.Sub(t.finishedAt) > shellHistoryTTL {
+			delete(r.tasks, t.id)
+			continue
+		}
+		finished = append(finished, t)
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		if finished[i].finishedAt.Equal(finished[j].finishedAt) {
+			return finished[i].seq > finished[j].seq
+		}
+		return finished[i].finishedAt.After(finished[j].finishedAt)
+	})
+	used := 0
+	for i, t := range finished {
+		// Account for backing array capacity, not just bytes currently visible.
+		t.mu.Lock()
+		used += t.stdout.Cap() + t.stderr.Cap() + cap(t.combined)
+		t.mu.Unlock()
+		if i >= shellHistoryCount || used > shellHistoryBytes {
+			delete(r.tasks, t.id)
+		}
+	}
+}
+
 func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) (*shellBackgroundTask, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneLocked(time.Now())
 	running := 0
 	for _, task := range r.tasks {
 		if task.running() {
@@ -328,6 +384,9 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 		}
 		task.mu.Unlock()
 		close(task.done)
+		r.mu.Lock()
+		r.pruneLocked(time.Now())
+		r.mu.Unlock()
 	}()
 	return task, nil
 }
@@ -335,15 +394,17 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 func (r *shellBackgroundRegistry) get(id string) (*shellBackgroundTask, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pruneLocked(time.Now())
 	task := r.tasks[strings.TrimSpace(id)]
 	if task == nil {
-		return nil, fmt.Errorf("unknown background terminal task %q", id)
+		return nil, fmt.Errorf("unknown background terminal task %q (unknown or expired)", id)
 	}
 	return task, nil
 }
 
 func (r *shellBackgroundRegistry) list() []ShellBackgroundTaskSummary {
 	r.mu.Lock()
+	r.pruneLocked(time.Now())
 	tasks := make([]*shellBackgroundTask, 0, len(r.tasks))
 	for _, task := range r.tasks {
 		tasks = append(tasks, task)

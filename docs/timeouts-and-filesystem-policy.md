@@ -147,3 +147,9 @@ Network regressions use local streaming HTTP/proxy servers and the real Curl
 engine. Filesystem regressions must create an external root outside the
 built-in home/tmp policy, then inspect actual file side effects; writing under
 `/tmp` alone does not prove that an explicit write root is connected.
+
+## Background terminal retention
+
+The existing limit of ten running processes is independent of completed-task history. The registry keeps at most 32 completed tasks with a combined 48 MiB budget for output buffer capacities, newest completion first. Entries older than one hour expire on the next registry operation. Expiration discards completed history only. An active reader that already has a task reference can finish. Unknown or expired task IDs return a lookup error.
+
+Each active combined stream keeps the latest 1 MiB in a circular buffer. Offsets remain absolute byte positions. A read behind the retained head starts at that head and reports truncation. The separate bounded stdout and stderr snapshots retain their original prefix semantics.

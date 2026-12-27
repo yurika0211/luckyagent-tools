@@ -181,3 +181,39 @@ func parseTemporaryToolName(t *testing.T, output string) string {
 	t.Fatalf("tool name missing from output: %s", output)
 	return ""
 }
+
+type recipeProvider struct{ testCredentialProvider }
+
+func (recipeProvider) FindRecipe(ctx context.Context, session, q, scope string) (string, error) {
+	if q != "calendar" {
+		return "[]", nil
+	}
+	return "calendar-read", ctx.Err()
+}
+func TestCredentialRecipeSeparateSessionApproval(t *testing.T) {
+	svc := NewEphemeralCredentialToolService(recipeProvider{})
+	svc.RegisterTools(NewRegistry())
+	args := map[string]any{"search_service": "calendar"}
+	exec := ExecutionContext{Context: context.Background(), SessionID: "second"}
+	if svc.factoryTool().Permission != PermApprove {
+		t.Fatal("missing gate")
+	}
+	result, err := svc.create(exec, args)
+	if err != nil || result.Output != "calendar-read" || len(svc.VisibleTools("second")) != 0 {
+		t.Fatal("search must not grant a tool")
+	}
+	args["credential_ref"] = "calendar-read"
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("combined operation")
+	}
+	delete(args, "credential_ref")
+	exec.Source = "autonomy"
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("background search")
+	}
+	exec.Source = ""
+	exec.SessionID = ""
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("anonymous search")
+	}
+}

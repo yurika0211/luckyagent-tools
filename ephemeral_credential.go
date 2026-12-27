@@ -71,21 +71,22 @@ type EphemeralCredentialToolService struct {
 }
 
 type ephemeralCredentialTool struct {
-	scope          string
-	name           string
-	displayName    string
-	description    string
-	credentialRef  string
-	method         string
-	idempotencyKey string
-	urlTemplate    string
-	bodyTemplate   string
-	authType       string
-	headerName     string
-	staticHeaders  map[string]string
-	parameters     map[string]Param
-	expiresAt      time.Time
-	maxResponse    int
+	credentialScope string
+	scope           string
+	name            string
+	displayName     string
+	description     string
+	credentialRef   string
+	method          string
+	idempotencyKey  string
+	urlTemplate     string
+	bodyTemplate    string
+	authType        string
+	headerName      string
+	staticHeaders   map[string]string
+	parameters      map[string]Param
+	expiresAt       time.Time
+	maxResponse     int
 }
 
 // NewEphemeralCredentialToolService creates the in-memory temporary-tool
@@ -143,6 +144,7 @@ func (s *EphemeralCredentialToolService) factoryTool() *Tool {
 			t.Parameters[k] = p
 		}
 		t.Parameters["search_service"] = Param{Type: "string", Description: "Find confirmed metadata for this task. Never submit secrets."}
+		t.Parameters["credential_scope"] = Param{Type: "string", Description: "Exact scope for managed HTTP execution, defaults to default."}
 		t.Parameters["search_scope"] = Param{Type: "string", Description: "Exact credential scope, defaults to default."}
 	}
 	return t
@@ -245,7 +247,7 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTool{
-		scope: scope, name: name, displayName: spec.displayName, description: spec.description,
+		credentialScope: credentialStringArg(args, "credential_scope"), scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, method: spec.method, idempotencyKey: spec.idempotencyKey, urlTemplate: spec.urlTemplate,
 		bodyTemplate: spec.bodyTemplate, authType: spec.authType, headerName: spec.headerName,
 		staticHeaders: spec.staticHeaders, parameters: spec.parameters, expiresAt: time.Now().Add(spec.ttl),
@@ -418,7 +420,7 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	resolve := resolver.withCredential
 	if provider, ok := s.resolver.(HTTPOnlyProvider); ok {
 		resolve = func(ctx context.Context, ref string, use func([]byte) error) error {
-			return provider.WithHTTP(ctx, ref, req, client, item.authType, use)
+			return provider.WithHTTP(ctx, ref, req, client, item.authType, item.credentialScope, use)
 		}
 	}
 	err = resolve(requestCtx, item.credentialRef, func(secret []byte) error {

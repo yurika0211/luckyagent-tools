@@ -13,7 +13,7 @@ type CredentialProvider interface {
 // HTTPOnlyProvider may constrain a credential to an approved request.
 // The host may replace the transport before the callback runs.
 type HTTPOnlyProvider interface {
-	WithHTTP(context.Context, string, *http.Request, *http.Client, string, func([]byte) error) error
+	WithHTTP(context.Context, string, *http.Request, *http.Client, string, string, func([]byte) error) error
 }
 
 // RecipeFinder is an optional host adapter. The approved factory call can

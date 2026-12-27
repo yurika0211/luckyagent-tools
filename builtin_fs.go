@@ -3,6 +3,7 @@ package tool
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -149,7 +150,7 @@ func TerminalTool(policies ...FilesystemPolicy) *Tool {
 			return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 		},
 		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
-			out, err := handleShellWithPolicy(exec.Sandbox, args, policy)
+			out, err := handleShellForExecution(exec.Context, exec.Sandbox, args, policy)
 			return ToolCallResult{Output: out}, err
 		},
 	}
@@ -240,6 +241,16 @@ func handleShellWithSandbox(snapshot *sandbox.Snapshot, args map[string]any) (st
 }
 
 func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, policy FilesystemPolicy) (string, error) {
+	return handleShellForExecution(context.Background(), snapshot, args, policy)
+}
+
+func handleShellForExecution(ctx context.Context, snapshot *sandbox.Snapshot, args map[string]any, policy FilesystemPolicy) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	command, ok := args["command"].(string)
 	if !ok {
 		return "", fmt.Errorf("command is required")
@@ -302,10 +313,10 @@ func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, poli
 	}
 
 	if background {
-		return shellBackgroundStart(snapshot, args, command, fullCommand, workdir, env)
+		return shellBackgroundStart(ctx, snapshot, args, command, fullCommand, workdir, env)
 	}
 
-	ctx := time.Duration(timeout) * time.Second
+	limit := time.Duration(timeout) * time.Second
 	if !sandboxModeCanStartProcess(snapshot) {
 		return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 	}
@@ -333,7 +344,11 @@ func handleShellWithPolicy(snapshot *sandbox.Snapshot, args map[string]any, poli
 			output = output[:shellBackgroundOutputLimit] + "\n... (truncated)"
 		}
 		return output, nil
-	case <-time.After(ctx):
+	case <-ctx.Done():
+		killShellProcessGroup(cmd)
+		<-done
+		return "", ctx.Err()
+	case <-time.After(limit):
 		killed := killShellProcessGroup(cmd)
 		<-done
 		return "", shellTimeoutError(requested, timeout, time.Since(started), killed)

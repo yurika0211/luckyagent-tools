@@ -446,15 +446,17 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 			return fmt.Errorf("send temporary credential request: %w", requestErr)
 		}
 		defer resp.Body.Close()
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+1))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+int64(len(secret))+1))
 		if readErr != nil {
 			return fmt.Errorf("read temporary credential response: %w", readErr)
 		}
 		truncated := len(data) > item.maxResponse
-		if truncated {
+		// Read one token beyond the limit so a reflected credential that
+		// crosses the truncation boundary cannot expose its prefix.
+		data = bytes.ReplaceAll(data, secret, []byte("[REDACTED_CREDENTIAL]"))
+		if len(data) > item.maxResponse {
 			data = data[:item.maxResponse]
 		}
-		data = bytes.ReplaceAll(data, secret, []byte("[REDACTED_CREDENTIAL]"))
 		output = strings.ReplaceAll(formatEphemeralHTTPResult(resp, data, truncated), value, "[REDACTED_CREDENTIAL]")
 		return nil
 	})

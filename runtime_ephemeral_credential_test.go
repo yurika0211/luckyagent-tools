@@ -217,3 +217,30 @@ func TestCredentialRecipeSeparateSessionApproval(t *testing.T) {
 		t.Fatal("anonymous search")
 	}
 }
+
+func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
+	old := ephemeralCredentialURLValidator
+	ephemeralCredentialURLValidator = func(string) error { return nil }
+	defer func() { ephemeralCredentialURLValidator = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "super-secret")
+		_, _ = w.Write([]byte(strings.Repeat("x", 1018) + "super-secret"))
+	}))
+	defer srv.Close()
+	svc := NewEphemeralCredentialToolService(testCredentialProvider{})
+	registry := NewRegistry()
+	svc.RegisterTools(registry)
+	exec := ExecutionContext{Context: context.Background(), SessionID: "one"}
+	_, err := svc.create(exec, map[string]any{"credential_ref": "github-main", "name": "read", "description": "read", "url_template": srv.URL, "max_response_bytes": 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range svc.tools["one"] {
+		result, err := svc.execute(exec, "one", item.name, nil)
+		if err != nil || strings.Contains(result.Output, "super") || !strings.Contains(result.Output, "truncated") {
+			t.Fatal("reflection at byte limit", err)
+		}
+		return
+	}
+	t.Fatal("missing wrapper")
+}

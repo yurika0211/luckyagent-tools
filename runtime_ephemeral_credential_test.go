@@ -181,3 +181,66 @@ func parseTemporaryToolName(t *testing.T, output string) string {
 	t.Fatalf("tool name missing from output: %s", output)
 	return ""
 }
+
+type recipeProvider struct{ testCredentialProvider }
+
+func (recipeProvider) FindRecipe(ctx context.Context, session, q, scope string) (string, error) {
+	if q != "calendar" {
+		return "[]", nil
+	}
+	return "calendar-read", ctx.Err()
+}
+func TestCredentialRecipeSeparateSessionApproval(t *testing.T) {
+	svc := NewEphemeralCredentialToolService(recipeProvider{})
+	svc.RegisterTools(NewRegistry())
+	args := map[string]any{"search_service": "calendar"}
+	exec := ExecutionContext{Context: context.Background(), SessionID: "second"}
+	if svc.factoryTool().Permission != PermApprove {
+		t.Fatal("missing gate")
+	}
+	result, err := svc.create(exec, args)
+	if err != nil || result.Output != "calendar-read" || len(svc.VisibleTools("second")) != 0 {
+		t.Fatal("search must not grant a tool")
+	}
+	args["credential_ref"] = "calendar-read"
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("combined operation")
+	}
+	delete(args, "credential_ref")
+	exec.Source = "autonomy"
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("background search")
+	}
+	exec.Source = ""
+	exec.SessionID = ""
+	if _, err = svc.create(exec, args); err == nil {
+		t.Fatal("anonymous search")
+	}
+}
+
+func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
+	old := ephemeralCredentialURLValidator
+	ephemeralCredentialURLValidator = func(string) error { return nil }
+	defer func() { ephemeralCredentialURLValidator = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "super-secret")
+		_, _ = w.Write([]byte(strings.Repeat("x", 1018) + "super-secret"))
+	}))
+	defer srv.Close()
+	svc := NewEphemeralCredentialToolService(testCredentialProvider{})
+	registry := NewRegistry()
+	svc.RegisterTools(registry)
+	exec := ExecutionContext{Context: context.Background(), SessionID: "one"}
+	_, err := svc.create(exec, map[string]any{"credential_ref": "github-main", "name": "read", "description": "read", "url_template": srv.URL, "max_response_bytes": 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range svc.tools["one"] {
+		result, err := svc.execute(exec, "one", item.name, nil)
+		if err != nil || strings.Contains(result.Output, "super") || !strings.Contains(result.Output, "truncated") {
+			t.Fatal("reflection at byte limit", err)
+		}
+		return
+	}
+	t.Fatal("missing wrapper")
+}

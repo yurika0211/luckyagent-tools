@@ -71,21 +71,22 @@ type EphemeralCredentialToolService struct {
 }
 
 type ephemeralCredentialTool struct {
-	scope          string
-	name           string
-	displayName    string
-	description    string
-	credentialRef  string
-	method         string
-	idempotencyKey string
-	urlTemplate    string
-	bodyTemplate   string
-	authType       string
-	headerName     string
-	staticHeaders  map[string]string
-	parameters     map[string]Param
-	expiresAt      time.Time
-	maxResponse    int
+	credentialScope string
+	scope           string
+	name            string
+	displayName     string
+	description     string
+	credentialRef   string
+	method          string
+	idempotencyKey  string
+	urlTemplate     string
+	bodyTemplate    string
+	authType        string
+	headerName      string
+	staticHeaders   map[string]string
+	parameters      map[string]Param
+	expiresAt       time.Time
+	maxResponse     int
 }
 
 // NewEphemeralCredentialToolService creates the in-memory temporary-tool
@@ -112,7 +113,7 @@ func (s *EphemeralCredentialToolService) RegisterTools(r *Registry) {
 // factoryTool is the model-facing tool that creates a temporary credential
 // bound HTTP tool after the host's normal approval gate allows the call.
 func (s *EphemeralCredentialToolService) factoryTool() *Tool {
-	return &Tool{
+	t := &Tool{
 		Name:        ephemeralCredentialFactoryName,
 		Description: "Create a short-lived session-scoped HTTP tool backed by a stored credential. The credential stays inside the tool executor and is never returned to the model. Use only declarative HTTP templates; no scripts or shell commands.",
 		Category:    CatBuiltin,
@@ -135,6 +136,18 @@ func (s *EphemeralCredentialToolService) factoryTool() *Tool {
 		},
 		ContextDetailedHandler: s.create,
 	}
+	if _, ok := s.resolver.(RecipeFinder); ok {
+		t.Description += " To discover a saved credential recipe first, supply only search_service (exact service or purpose keyword) and optional search_scope. This requires separate approval and grants no access. For creation supply credential_ref, name, description and url_template."
+		for _, k := range []string{"credential_ref", "name", "description", "url_template"} {
+			p := t.Parameters[k]
+			p.Required = false
+			t.Parameters[k] = p
+		}
+		t.Parameters["search_service"] = Param{Type: "string", Description: "Find confirmed metadata for this task. Never submit secrets."}
+		t.Parameters["credential_scope"] = Param{Type: "string", Description: "Exact scope for managed HTTP execution, defaults to default."}
+		t.Parameters["search_scope"] = Param{Type: "string", Description: "Exact credential scope, defaults to default."}
+	}
+	return t
 }
 
 // VisibleTools returns schemas for temporary tools belonging to one session.
@@ -206,6 +219,19 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 	if strings.EqualFold(strings.TrimSpace(exec.Source), "autonomy") {
 		return ToolCallResult{}, fmt.Errorf("temporary credential tools cannot be created in background autonomy tasks")
 	}
+	if _, search := args["search_service"]; search {
+		finder, ok := s.resolver.(RecipeFinder)
+		if !ok || exec.Context == nil {
+			return ToolCallResult{}, fmt.Errorf("credential discovery unavailable")
+		}
+		for k := range args {
+			if k != "search_service" && k != "search_scope" {
+				return ToolCallResult{}, fmt.Errorf("search and creation require separate approvals")
+			}
+		}
+		result, err := finder.FindRecipe(exec.Context, scope, credentialStringArg(args, "search_service"), credentialStringArg(args, "search_scope"))
+		return ToolCallResult{Output: result}, err
+	}
 	spec, err := parseEphemeralCredentialSpec(args)
 	if err != nil {
 		return ToolCallResult{}, err
@@ -221,7 +247,7 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTool{
-		scope: scope, name: name, displayName: spec.displayName, description: spec.description,
+		credentialScope: credentialStringArg(args, "credential_scope"), scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, method: spec.method, idempotencyKey: spec.idempotencyKey, urlTemplate: spec.urlTemplate,
 		bodyTemplate: spec.bodyTemplate, authType: spec.authType, headerName: spec.headerName,
 		staticHeaders: spec.staticHeaders, parameters: spec.parameters, expiresAt: time.Now().Add(spec.ttl),
@@ -360,6 +386,8 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	if requestCtx == nil {
 		requestCtx = context.Background()
 	}
+	requestCtx, cancel := context.WithDeadline(requestCtx, item.expiresAt)
+	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, item.method, rawURL, strings.NewReader(body))
 	if err != nil {
 		return ToolCallResult{}, fmt.Errorf("create temporary credential request: %w", err)
@@ -389,7 +417,19 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 
 	var output string
 	resolver := credentialResolver{provider: s.resolver}
-	err = resolver.withCredential(requestCtx, item.credentialRef, func(secret []byte) error {
+	resolve := resolver.withCredential
+	if provider, ok := s.resolver.(HTTPOnlyProvider); ok {
+		resolve = func(ctx context.Context, ref string, use func([]byte) error) error {
+			return provider.WithHTTP(ctx, ref, req, client, item.authType, item.credentialScope, use)
+		}
+	}
+	err = resolve(requestCtx, item.credentialRef, func(secret []byte) error {
+		if _, err := s.lookup(item.scope, item.name); err != nil {
+			return err
+		}
+		if err := requestCtx.Err(); err != nil {
+			return err
+		}
 		value := string(secret)
 		switch item.authType {
 		case "bearer":
@@ -406,16 +446,18 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 			return fmt.Errorf("send temporary credential request: %w", requestErr)
 		}
 		defer resp.Body.Close()
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+1))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+int64(len(secret))+1))
 		if readErr != nil {
 			return fmt.Errorf("read temporary credential response: %w", readErr)
 		}
 		truncated := len(data) > item.maxResponse
-		if truncated {
+		// Read one token beyond the limit so a reflected credential that
+		// crosses the truncation boundary cannot expose its prefix.
+		data = bytes.ReplaceAll(data, secret, []byte("[REDACTED_CREDENTIAL]"))
+		if len(data) > item.maxResponse {
 			data = data[:item.maxResponse]
 		}
-		data = bytes.ReplaceAll(data, secret, []byte("[REDACTED_CREDENTIAL]"))
-		output = formatEphemeralHTTPResult(resp, data, truncated)
+		output = strings.ReplaceAll(formatEphemeralHTTPResult(resp, data, truncated), value, "[REDACTED_CREDENTIAL]")
 		return nil
 	})
 	if err != nil {

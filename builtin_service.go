@@ -44,6 +44,8 @@ func (s *BuiltinToolService) RegisterTools(r *Registry) {
 	}
 	r.Register(TerminalTool(s.filesystemPolicy))
 	r.Register(TerminalOutputTool())
+	r.Register(TerminalInputTool())
+	r.Register(TerminalListTool())
 	r.Register(TerminalKillTool())
 	r.Register(AskUserTool())
 	r.Register(RequestCredentialTool())

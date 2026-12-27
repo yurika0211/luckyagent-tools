@@ -12,6 +12,8 @@ func RegisterBuiltinToolsWithConfig(r *Registry, searchCfg *WebSearchConfig, ope
 	policy := DefaultFilesystemPolicy()
 	r.Register(TerminalTool())
 	r.Register(TerminalOutputTool())
+	r.Register(TerminalInputTool())
+	r.Register(TerminalListTool())
 	r.Register(TerminalKillTool())
 	r.Register(FileReadTool(policy))
 	r.Register(DocumentReadTool(policy))

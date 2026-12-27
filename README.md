@@ -179,3 +179,9 @@ The X11 backend has a bounded native screenshot fallback when ImageMagick is
 missing or fails; see [X11 capture](docs/x11-capture.md). Tool conversion sorts
 the JSON Schema `required` array so map iteration does not reorder required
 parameter names between otherwise identical requests.
+
+### Session-bound background terminal
+
+Run long commands with `terminal(background=true)` in the normal approved execution context. The receipt contains an opaque task ID. Reads, input, list and kill use the host's ExecutionContext.SessionID. Sessionless SDK calls only see sessionless tasks. Use TerminalSession(id).Watch to wait for completion without fetching logs. Closing a reader never kills the process. The registry keeps up to 10 running tasks and 32 completed records per process (48 MiB combined history budget, one hour TTL), with the last 1 MiB of each combined stream. Restart or eviction makes old IDs unavailable.
+
+`terminal_output` defaults to status only. Supply offset and limit for diagnostics (default 1 KiB, maximum 4 KiB), resume at next_offset in bytes. A larger returned offset indicates dropped history. One UTF-8 rune may exceed a tiny limit. Waits are capped at 30 seconds and never kill the process. Check state and exit_code separately. A zero exit does not verify produced files.

@@ -186,6 +186,9 @@ type Snapshot struct {
 	Root         string
 
 	cleanupOnce sync.Once
+	cleanupMu   sync.Mutex
+	closing     bool
+	processes   int
 }
 
 type snapshotContextKey struct{}
@@ -209,7 +212,37 @@ func (s *Snapshot) Close() {
 	if s == nil || s.Mode != ModeIso || s.Root == "" {
 		return
 	}
-	s.cleanupOnce.Do(func() { _ = os.RemoveAll(s.Root) })
+	s.cleanupMu.Lock()
+	s.closing = true
+	idle := s.processes == 0
+	s.cleanupMu.Unlock()
+	if idle {
+		s.cleanupOnce.Do(func() { _ = os.RemoveAll(s.Root) })
+	}
+}
+
+// RetainProcess keeps an isolated workspace alive after a turn returns.
+// Call the release function on launch failure or when the child is reaped.
+// This never changes how Command constructs or authorizes a process.
+func (s *Snapshot) RetainProcess() (func(), error) {
+	if !s.Isolated() {
+		return func() {}, nil
+	}
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	if s.closing {
+		return nil, errors.New("isolated workspace is closed")
+	}
+	s.processes++
+	return sync.OnceFunc(func() {
+		s.cleanupMu.Lock()
+		s.processes--
+		cleanup := s.closing && s.processes == 0
+		s.cleanupMu.Unlock()
+		if cleanup {
+			s.Close()
+		}
+	}), nil
 }
 
 func (s *Snapshot) Isolated() bool { return s != nil && s.Mode == ModeIso }

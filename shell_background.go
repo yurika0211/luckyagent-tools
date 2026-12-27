@@ -1,7 +1,6 @@
 package tool
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,11 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
@@ -48,6 +48,7 @@ type ShellBackgroundTaskSummary struct {
 // stdout/stderr output from a background terminal task.
 type ShellBackgroundOutputChunk struct {
 	TaskID     string `json:"task_id"`
+	TotalBytes int64  `json:"total_bytes"`
 	Chunk      string `json:"chunk"`
 	Offset     int64  `json:"offset"`
 	NextOffset int64  `json:"next_offset"`
@@ -60,6 +61,7 @@ type ShellBackgroundOutputChunk struct {
 // Timeout does not kill it. Output is snapshotted and retained in a bounded
 // combined stream so incremental consumers can poll from an offset.
 type shellBackgroundTask struct {
+	session     TerminalSession
 	id          string
 	seq         int
 	command     string
@@ -67,7 +69,6 @@ type shellBackgroundTask struct {
 	cmd         *exec.Cmd
 	startedAt   time.Time
 	done        chan struct{}
-	waitErr     error
 	finishedAt  time.Time
 	exitCode    int
 	hasExitCode bool
@@ -77,9 +78,8 @@ type shellBackgroundTask struct {
 	stdin       io.WriteCloser
 	stdinClosed bool
 
-	mu                  sync.Mutex
-	stdout              bytes.Buffer
-	stderr              bytes.Buffer
+	mu sync.Mutex
+
 	combined            []byte
 	combinedHead        int
 	totalBytes          int64
@@ -159,23 +159,6 @@ func (t *shellBackgroundTask) combinedSliceLocked(start, n int) string {
 	return b.String()
 }
 
-func (t *shellBackgroundTask) snapshot() (output string, running bool, exitErr error) {
-	t.mu.Lock()
-	running = t.running()
-	output = formatShellOutput(t.stdout.String(), t.stderr.String(), nil)
-	if !running {
-		exitErr = t.waitErr
-		if exitErr != nil {
-			output += fmt.Sprintf("\n[exit code: %v]", exitErr)
-		}
-	}
-	t.mu.Unlock()
-	if len(output) > shellBackgroundOutputLimit {
-		output = output[:shellBackgroundOutputLimit] + "\n... (truncated)"
-	}
-	return output, running, exitErr
-}
-
 func (t *shellBackgroundTask) summary() ShellBackgroundTaskSummary {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -234,14 +217,31 @@ func (t *shellBackgroundTask) readFromOffset(offset int64, limit int) ShellBackg
 	}
 
 	startIdx := int(effectiveOffset - t.retainedStartOffset)
+	// Copy only the requested window and enough lookahead to finish a rune,
+	// including when the rune wraps around the circular buffer.
 	available := len(t.combined) - startIdx
-	n := min(available, limit)
-	chunk := t.combinedSliceLocked(startIdx, n)
-	tailTruncated := n < available
-	nextOffset := effectiveOffset + int64(n)
+	avail := t.combinedSliceLocked(startIdx, min(available, limit+utf8.UTFMax-1))
+	// Keep partial UTF-8 at the writer tail until more bytes arrive. Allow
+	// one complete rune when a tiny limit cannot represent even one.
+	end := 0
+	for end < len(avail) && end < limit {
+		if running && !utf8.FullRuneInString(avail[end:]) {
+			break
+		}
+		_, size := utf8.DecodeRuneInString(avail[end:])
+		if end > 0 && end+size > limit {
+			break
+		}
+		end += size
+	}
+	tailTruncated := end < available
+	avail = avail[:end]
+	nextOffset := effectiveOffset + int64(len(avail))
+
 	return ShellBackgroundOutputChunk{
 		TaskID:     t.id,
-		Chunk:      chunk,
+		TotalBytes: t.totalBytes,
+		Chunk:      avail,
 		Offset:     effectiveOffset,
 		NextOffset: nextOffset,
 		Truncated:  headTruncated || tailTruncated,
@@ -317,7 +317,7 @@ func (r *shellBackgroundRegistry) pruneLocked(now time.Time) {
 	for i, t := range finished {
 		// Account for backing array capacity, not just bytes currently visible.
 		t.mu.Lock()
-		used += t.stdout.Cap() + t.stderr.Cap() + cap(t.combined)
+		used += cap(t.combined)
 		t.mu.Unlock()
 		if i >= shellHistoryCount || used > shellHistoryBytes {
 			delete(r.tasks, t.id)
@@ -326,6 +326,10 @@ func (r *shellBackgroundRegistry) pruneLocked(now time.Time) {
 }
 
 func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) (*shellBackgroundTask, error) {
+	return r.startIn("", cmd, command, workdir)
+}
+
+func (r *shellBackgroundRegistry) startIn(session TerminalSession, cmd *exec.Cmd, command, workdir string) (*shellBackgroundTask, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked(time.Now())
@@ -344,7 +348,8 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 	}
 	r.seq++
 	task := &shellBackgroundTask{
-		id:               shellBackgroundIDPrefix + strconv.Itoa(r.seq),
+		id:               shellBackgroundIDPrefix + uuid.NewString(),
+		session:          session,
 		seq:              r.seq,
 		command:          command,
 		workdir:          workdir,
@@ -354,10 +359,8 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 		stdin:            stdinPipe,
 		maxRetainedBytes: shellBackgroundMaxRetainedBytes,
 	}
-	stdout := &lockedBuffer{task: task, buf: &task.stdout, mu: &task.mu}
-	stderr := &lockedBuffer{task: task, buf: &task.stderr, mu: &task.mu}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	cmd.Stdout = task
+	cmd.Stderr = task
 	configureShellProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
@@ -368,7 +371,6 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 		err := cmd.Wait()
 		task.closeStdin()
 		task.mu.Lock()
-		task.waitErr = err
 		task.finishedAt = time.Now()
 		if err == nil {
 			task.hasExitCode = true
@@ -383,8 +385,8 @@ func (r *shellBackgroundRegistry) start(cmd *exec.Cmd, command, workdir string) 
 				task.exitCode = cmd.ProcessState.ExitCode()
 			}
 		}
-		task.mu.Unlock()
 		close(task.done)
+		task.mu.Unlock()
 		r.mu.Lock()
 		r.pruneLocked(time.Now())
 		r.mu.Unlock()
@@ -403,12 +405,15 @@ func (r *shellBackgroundRegistry) get(id string) (*shellBackgroundTask, error) {
 	return task, nil
 }
 
-func (r *shellBackgroundRegistry) list() []ShellBackgroundTaskSummary {
+func (session TerminalSession) List() []ShellBackgroundTaskSummary {
+	r := shellBackground
 	r.mu.Lock()
 	r.pruneLocked(time.Now())
 	tasks := make([]*shellBackgroundTask, 0, len(r.tasks))
 	for _, task := range r.tasks {
-		tasks = append(tasks, task)
+		if task.session == session {
+			tasks = append(tasks, task)
+		}
 	}
 	r.mu.Unlock()
 
@@ -422,33 +427,12 @@ func (r *shellBackgroundRegistry) list() []ShellBackgroundTaskSummary {
 	return summaries
 }
 
-// lockedBuffer serializes writes from the process with snapshot and offset reads.
-type lockedBuffer struct {
-	task *shellBackgroundTask
-	mu   *sync.Mutex
-	buf  *bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.task != nil {
-		b.task.appendCombinedLocked(p)
-		maxRetained := b.task.maxRetainedBytes
-		if maxRetained <= 0 {
-			maxRetained = shellBackgroundMaxRetainedBytes
-		}
-		if b.buf.Len() < maxRetained {
-			remain := maxRetained - b.buf.Len()
-			if len(p) > remain {
-				_, _ = b.buf.Write(p[:remain])
-			} else {
-				_, _ = b.buf.Write(p)
-			}
-		}
-		return len(p), nil
-	}
-	return b.buf.Write(p)
+// Write serializes stdout and stderr with cursor reads.
+func (t *shellBackgroundTask) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.appendCombinedLocked(p)
+	return len(p), nil
 }
 
 func formatShellOutput(stdout, stderr string, waitErr error) string {
@@ -500,14 +484,19 @@ func shellInt64Arg(args map[string]any, key string) (int64, bool) {
 	return 0, false
 }
 
-func shellBackgroundStart(ctx context.Context, snapshot *sandbox.Snapshot, args map[string]any, command, fullCommand, workdir string, env map[string]string) (string, error) {
+func shellBackgroundStart(ctx context.Context, snapshot *sandbox.Snapshot, session TerminalSession, command, fullCommand, workdir string, env map[string]string) (string, error) {
 	var cmd *exec.Cmd
 	var err error
 	if !sandboxModeCanStartProcess(snapshot) {
 		return "", fmt.Errorf("%w: terminal needs an authorized sandbox snapshot", sandbox.ErrModeNotAuthorized)
 	}
+	release, err := snapshot.RetainProcess()
+	if err != nil {
+		return "", err
+	}
 	cmd, err = snapshot.Command(fullCommand, workdir, env)
 	if err != nil {
+		release()
 		return "", err
 	}
 	scope, _ := ctx.Value(delegateShellKey{}).(*delegateShellScope)
@@ -515,49 +504,64 @@ func shellBackgroundStart(ctx context.Context, snapshot *sandbox.Snapshot, args 
 		scope.mu.Lock()
 		defer scope.mu.Unlock()
 		if scope.closed || scope.ctx.Err() != nil {
+			release()
 			return "", context.Canceled
 		}
 	}
-	task, err := shellBackground.start(cmd, command, workdir)
+	task, err := shellBackground.startIn(session, cmd, command, workdir)
 	if err != nil {
+		release()
 		return "", err
 	}
 	if scope != nil {
 		scope.trackLocked(task)
 	}
-	return fmt.Sprintf("task_id=%s\nbackground terminal started\ncommand: %s", task.id, command), nil
+	if snapshot.Isolated() {
+		go func() { <-task.done; release() }()
+	}
+	return fmt.Sprintf("task_id=%s\nbackground terminal started", task.id), nil
 }
 
-// shellBackgroundWait snapshots one task. waitSeconds 0 returns immediately.
-// A positive wait returns when the process exits or the wait elapses. It does
-// not kill a task that is still running.
-func shellBackgroundWait(id string, waitSeconds int) (string, error) {
+// TerminalSession is supplied by the authenticated host or tool execution
+// context, never by model arguments. The empty value selects only legacy,
+// sessionless tasks, never all sessions.
+type TerminalSession string
+
+func (session TerminalSession) task(id string) (*shellBackgroundTask, error) {
 	task, err := shellBackground.get(id)
+	if err != nil || task.session != session {
+		return nil, fmt.Errorf("unknown background terminal task %q", id)
+	}
+	return task, nil
+}
+
+// Watch returns a completion signal and a status accessor bound to this
+// exact process. No output is copied and no tool invocation is needed.
+func (session TerminalSession) Watch(id string) (<-chan struct{}, func() ShellBackgroundTaskSummary, error) {
+	task, err := session.task(id)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
-	if waitSeconds > 0 {
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-		defer timer.Stop()
-		select {
-		case <-task.done:
-		case <-timer.C:
-		}
+	return task.done, task.summary, nil
+}
+
+func terminalStatus(t *shellBackgroundTask) string {
+	s := t.summary()
+	msg := fmt.Sprintf("task_id=%s\nstate=%s\ntotal_bytes=%d", s.TaskID, s.State, s.TotalBytes)
+	if s.ExitCode != nil {
+		msg += fmt.Sprintf("\nexit_code=%d", *s.ExitCode)
 	}
-	output, running, _ := task.snapshot()
-	state := "exited"
-	if running {
-		state = "running"
-	}
-	return fmt.Sprintf("task_id=%s\nstate=%s\n%s", task.id, state, output), nil
+	return msg
 }
 
 func killTaskInternal(task *shellBackgroundTask) (wasRunning bool) {
-	if !task.running() {
+	task.mu.Lock()
+	if !task.running() || task.killed {
+		task.mu.Unlock()
+		<-task.done
 		task.closeStdin()
 		return false
 	}
-	task.mu.Lock()
 	task.killed = true
 	task.mu.Unlock()
 	// Signal/kill the child before closing stdin: if writeStdin is blocked in
@@ -574,85 +578,103 @@ func killTaskInternal(task *shellBackgroundTask) (wasRunning bool) {
 	return true
 }
 
-func shellBackgroundKill(id string) (string, error) {
-	task, err := shellBackground.get(id)
-	if err != nil {
-		return "", err
-	}
-	wasRunning := killTaskInternal(task)
-	output, _, _ := task.snapshot()
-	if !wasRunning {
-		return fmt.Sprintf("task_id=%s\nstate=exited\n%s", task.id, output), nil
-	}
-	return fmt.Sprintf("task_id=%s\nstate=killed\n%s", task.id, output), nil
+// Sessionless SDK entry points cannot access tasks owned by an Agent session.
+func ShellBackgroundList() []ShellBackgroundTaskSummary { return TerminalSession("").List() }
+func ShellBackgroundOutput(id string, offset int64, limit int) (ShellBackgroundOutputChunk, error) {
+	return TerminalSession("").Output(id, offset, limit)
 }
-
-// ShellBackgroundList returns summaries of all tracked background terminal tasks.
-func ShellBackgroundList() []ShellBackgroundTaskSummary {
-	return shellBackground.list()
+func ShellBackgroundWriteInput(id, input string, eof bool) (int, error) {
+	return TerminalSession("").WriteInput(id, input, eof)
 }
+func ShellBackgroundKill(id string) error { return TerminalSession("").Kill(id) }
 
-// ShellBackgroundOutput reads an incremental chunk from a background terminal task.
-func ShellBackgroundOutput(taskID string, offset int64, limit int) (ShellBackgroundOutputChunk, error) {
-	task, err := shellBackground.get(taskID)
+func (session TerminalSession) Output(id string, offset int64, limit int) (ShellBackgroundOutputChunk, error) {
+	t, err := session.task(id)
 	if err != nil {
 		return ShellBackgroundOutputChunk{}, err
 	}
-	return task.readFromOffset(offset, limit), nil
+	return t.readFromOffset(offset, limit), nil
 }
 
-// ShellBackgroundWriteInput writes input (and optional EOF) to a running task's stdin.
-func ShellBackgroundWriteInput(taskID string, input string, eof bool) (int, error) {
-	task, err := shellBackground.get(taskID)
+func (session TerminalSession) WriteInput(id, input string, eof bool) (int, error) {
+	t, err := session.task(id)
 	if err != nil {
 		return 0, err
 	}
-	return task.writeStdin(input, eof)
+	return t.writeStdin(input, eof)
 }
 
-// ShellBackgroundKill stops a running background terminal task.
-func ShellBackgroundKill(taskID string) error {
-	task, err := shellBackground.get(taskID)
+func (session TerminalSession) Kill(id string) error {
+	t, err := session.task(id)
 	if err != nil {
 		return err
 	}
-	killTaskInternal(task)
+	if !killTaskInternal(t) {
+		return fmt.Errorf("background terminal task %s is not running", id)
+	}
 	return nil
 }
 
+func sessionTerminalHandler(fn func(TerminalSession, context.Context, map[string]any) (string, error)) func(ExecutionContext, map[string]any) (ToolCallResult, error) {
+	return func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+		ctx := exec.Context
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		output, err := fn(TerminalSession(exec.SessionID), ctx, args)
+		return ToolCallResult{Output: output}, err
+	}
+}
+
 func handleShellOutput(args map[string]any) (string, error) {
+	return TerminalSession("").handleOutput(context.Background(), args)
+}
+
+func (session TerminalSession) handleOutput(ctx context.Context, args map[string]any) (string, error) {
 	id, _ := args["task_id"].(string)
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("task_id is required")
 	}
 	offset, hasOffset := shellInt64Arg(args, "offset")
 	limitVal, hasLimit := shellInt64Arg(args, "limit")
-	if !hasOffset && !hasLimit {
-		return shellBackgroundWait(id, shellOutputWaitArg(args))
+	if _, ok := args["offset"]; ok && !hasOffset {
+		return "", fmt.Errorf("invalid offset")
 	}
-	task, err := shellBackground.get(id)
+	if _, ok := args["limit"]; ok && !hasLimit {
+		return "", fmt.Errorf("invalid limit")
+	}
+	if offset < 0 || limitVal < 0 {
+		return "", fmt.Errorf("negative terminal offset or limit")
+	}
+	task, err := session.task(id)
 	if err != nil {
 		return "", err
 	}
-	if waitSeconds := shellOutputWaitArg(args); waitSeconds > 0 {
-		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
+	if seconds := shellOutputWaitArg(args); seconds > 0 {
+		timer := time.NewTimer(time.Duration(min(seconds, 30)) * time.Second)
 		defer timer.Stop()
 		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
 		case <-task.done:
 		case <-timer.C:
 		}
 	}
-	if limitVal < 0 {
-		limitVal = 0
+	if !hasOffset && !hasLimit {
+		return terminalStatus(task), nil
 	}
-	if limitVal > shellBackgroundMaxReadChunkLimit {
-		limitVal = shellBackgroundMaxReadChunkLimit
+	if limitVal == 0 {
+		limitVal = 1024
 	}
-	chunk := task.readFromOffset(offset, int(limitVal))
+	chunk := task.readFromOffset(offset, int(min(limitVal, 4096)))
 	return prettyStructuredValue(chunk)
 }
 
 func handleShellInput(args map[string]any) (string, error) {
+	return TerminalSession("").handleInput(context.Background(), args)
+}
+
+func (session TerminalSession) handleInput(ctx context.Context, args map[string]any) (string, error) {
 	id, _ := args["task_id"].(string)
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("task_id is required")
@@ -662,7 +684,7 @@ func handleShellInput(args map[string]any) (string, error) {
 	if input == "" && !eof {
 		return "", fmt.Errorf("input or eof=true is required")
 	}
-	written, err := ShellBackgroundWriteInput(id, input, eof)
+	written, err := session.WriteInput(id, input, eof)
 	if err != nil {
 		return "", err
 	}
@@ -674,15 +696,33 @@ func handleShellInput(args map[string]any) (string, error) {
 }
 
 func handleShellList(args map[string]any) (string, error) {
-	return prettyStructuredValue(ShellBackgroundList())
+	return TerminalSession("").handleList(context.Background(), args)
+}
+
+func (session TerminalSession) handleList(ctx context.Context, args map[string]any) (string, error) {
+	rows := session.List()
+	for i := range rows {
+		rows[i].Command = ""
+		rows[i].Workdir = ""
+	}
+	return prettyStructuredValue(rows)
 }
 
 func handleShellKill(args map[string]any) (string, error) {
+	return TerminalSession("").handleKill(context.Background(), args)
+}
+
+func (session TerminalSession) handleKill(ctx context.Context, args map[string]any) (string, error) {
 	id, _ := args["task_id"].(string)
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("task_id is required")
 	}
-	return shellBackgroundKill(id)
+	task, err := session.task(id)
+	if err != nil {
+		return "", err
+	}
+	killTaskInternal(task)
+	return terminalStatus(task), nil
 }
 
 // resetShellBackgroundTasks drops finished bookkeeping between tests. Live

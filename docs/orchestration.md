@@ -35,12 +35,3 @@ go build ./...
 The repository split introduces no runtime configuration keys and preserves
 the existing task/queue storage formats. `subagent mode=autonomy_queue` retains
 its previous metadata-only behavior; background work uses `autonomy action=add`.
-
-## Delegate terminal cancellation
-
-Foreground terminal calls observe their execution context and wait for process
-exit on cancellation. Background shells started by a delegated executor are
-scoped to that invocation. The executor waits for them before returning and
-uses the terminal's existing termination and forced-stop path on cancellation.
-Ordinary background terminals outside delegates keep their existing lifetime.
-Unix process groups do not contain processes that deliberately detach.

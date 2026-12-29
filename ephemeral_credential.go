@@ -1,7 +1,6 @@
 package tool
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -418,7 +417,7 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 		return ToolCallResult{}, err
 	}
 	if err := ephemeralCredentialURLValidator(rawURL); err != nil {
-		return ToolCallResult{}, fmt.Errorf("validate temporary credential URL: %w", err)
+		return ToolCallResult{}, errGrant
 	}
 	body, err := renderJSONTemplate(item.bodyTemplate, args, item.parameters)
 	if err != nil {
@@ -435,7 +434,7 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, item.method, rawURL, strings.NewReader(body))
 	if err != nil {
-		return ToolCallResult{}, fmt.Errorf("create temporary credential request: %w", err)
+		return ToolCallResult{}, errGrant
 	}
 	for key, value := range item.staticHeaders {
 		req.Header.Set(key, value)
@@ -481,14 +480,14 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 			return fmt.Errorf("temporary credential request failed")
 		}
 		defer resp.Body.Close()
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+int64(len(secret))+1))
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+6*int64(len(secret))+1))
 		if readErr != nil {
 			return fmt.Errorf("temporary credential response unavailable")
 		}
 		truncated := len(data) > item.maxResponse
 		// Read one token beyond the limit so a reflected credential that
 		// crosses the truncation boundary cannot expose its prefix.
-		data = bytes.ReplaceAll(data, secret, []byte("[REDACTED_CREDENTIAL]"))
+		data = []byte(scrubCredentialOutput(string(data), secret))
 		if len(data) > item.maxResponse {
 			data = data[:item.maxResponse]
 		}
@@ -714,7 +713,7 @@ func parseStaticHeaders(raw string) (map[string]string, error) {
 		if err := validateRequestHeader(name, value); err != nil {
 			return nil, err
 		}
-		if sensitiveHeader(name) {
+		if sensitiveHeader(name) || routingHeader(name) {
 			return nil, fmt.Errorf("static header cannot carry credentials")
 		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
@@ -725,7 +724,24 @@ func parseStaticHeaders(raw string) (map[string]string, error) {
 	return headers, nil
 }
 
+var credentialHeaderName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,126}$`)
+
+func routingHeader(name string) bool {
+	if !credentialHeaderName.MatchString(name) {
+		return true
+	}
+	lower := strings.ToLower(name)
+	switch lower {
+	case "forwarded", "te", "upgrade", "trailer", "x-original-url", "x-rewrite-url", "x-http-method", "x-http-method-override", "x-method-override":
+		return true
+	}
+	return strings.HasPrefix(lower, "proxy-") || strings.HasPrefix(lower, "x-forwarded-")
+}
+
 func validateCredentialHeaderName(name string) error {
+	if routingHeader(name) {
+		return errGrant
+	}
 	if err := validateRequestHeader(name, "placeholder"); err != nil {
 		return err
 	}
@@ -821,9 +837,7 @@ func renderJSONTemplate(template string, args map[string]any, parameters map[str
 func formatEphemeralHTTPResult(resp *http.Response, data []byte, truncated bool) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("HTTP %d %s\n", resp.StatusCode, http.StatusText(resp.StatusCode)))
-	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
-		b.WriteString("Content-Type: " + ct + "\n")
-	}
+	// No caller-controlled status text, response headers or cookies.
 	if truncated {
 		b.WriteString("[response truncated]\n")
 	}

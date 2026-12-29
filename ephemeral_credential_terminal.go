@@ -340,7 +340,7 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 			return buildErr
 		}
 		cmd.WaitDelay = 2 * time.Second
-		stdout, stderr := credentialOutput{limit: 10001 + len(secret)}, credentialOutput{limit: 10001 + len(secret)}
+		stdout, stderr := credentialOutput{limit: 10001 + 6*len(secret)}, credentialOutput{limit: 10001 + 6*len(secret)}
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		runErr := cmd.Run()
@@ -377,7 +377,7 @@ func redactEphemeralTerminalOutput(stdout, stderr string, secret []byte) string 
 		if len(secret) == 0 {
 			return value
 		}
-		return strings.ReplaceAll(value, string(secret), "[REDACTED_CREDENTIAL]")
+		return scrubCredentialOutput(value, secret)
 	}
 	output := redact(stdout)
 	if stderr != "" {

@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -16,11 +18,47 @@ import (
 	utils "github.com/yurika0211/luckyagent-tools/textutil"
 )
 
+// Keep transport and HTTP failures separate from valid empty search responses.
+// -q prevents local curlrc output options from corrupting the status trailer.
+func searchCurl(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "curl", append([]string{"-q", "-w", "\\n%{http_code}"}, args...)...)
+	data, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 6:
+				return nil, engineError("dns_failed")
+			case 7:
+				return nil, engineError("connect_failed")
+			case 28:
+				return nil, context.DeadlineExceeded
+			}
+		}
+		return nil, reason(err)
+	}
+	i := bytes.LastIndexByte(data, '\n')
+	if i < 0 {
+		return nil, invalidResponse
+	}
+	code, err := strconv.Atoi(string(data[i+1:]))
+	if err != nil || code < 100 || code > 599 {
+		return nil, invalidResponse
+	}
+	if code < 200 || code >= 300 {
+		return nil, engineError(fmt.Sprintf("http_%d", code))
+	}
+	return data[:i], nil
+}
+
 // ---------------------------------------------------------------------------
 // Brave Search API
 // ---------------------------------------------------------------------------
 
-func searchWithBrave(apiKey, proxy, query string, count int) ([]SearchResult, error) {
+func searchWithBrave(ctx context.Context, apiKey, proxy, query string, count int) ([]SearchResult, error) {
 	reqURL := fmt.Sprintf("https://api.search.brave.com/res/v1/web/search?q=%s&count=%d",
 		urlEncode(query), count)
 
@@ -33,18 +71,9 @@ func searchWithBrave(apiKey, proxy, query string, count int) ([]SearchResult, er
 		args = append(args, "--proxy", proxy)
 	}
 
-	cmd := exec.Command("curl", args...)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = nil
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("brave api request failed: %w", err)
-	}
-
-	output := stdout.String()
-	if output == "" {
-		return nil, fmt.Errorf("brave: empty response")
+	body, err := searchCurl(ctx, args...)
+	if err != nil {
+		return nil, err
 	}
 
 	var resp struct {
@@ -56,14 +85,9 @@ func searchWithBrave(apiKey, proxy, query string, count int) ([]SearchResult, er
 			} `json:"results"`
 		} `json:"web"`
 	}
-	if err := json.Unmarshal([]byte(output), &resp); err != nil {
-		return nil, fmt.Errorf("brave: parse response failed: %w", err)
+	if json.Unmarshal(body, &resp) != nil || resp.Web.Results == nil {
+		return nil, invalidResponse
 	}
-
-	if len(resp.Web.Results) == 0 {
-		return nil, fmt.Errorf("brave: no results")
-	}
-
 	results := make([]SearchResult, 0, len(resp.Web.Results))
 	for _, r := range resp.Web.Results {
 		results = append(results, SearchResult{Title: r.Title, URL: r.URL, Snippet: r.Description, Source: "brave"})
@@ -76,34 +100,27 @@ func searchWithBrave(apiKey, proxy, query string, count int) ([]SearchResult, er
 // ---------------------------------------------------------------------------
 
 func searchWithDDGS(ctx context.Context, query string, count int) ([]SearchResult, error) {
-	script := fmt.Sprintf(
-		`import json; from ddgs import DDGS; ddgs=DDGS(timeout=10); results=ddgs.text(%q, max_results=%d); print(json.dumps(results, ensure_ascii=False))`,
-		query, count,
-	)
-
-	cmd := exec.CommandContext(ctx, "python3", "-c", script)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = nil
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ddgs search failed: %w", err)
+	const script = `import json,sys
+try:
+    from ddgs import DDGS
+except ModuleNotFoundError:
+    sys.exit(78)
+print(json.dumps(DDGS(timeout=10).text(sys.argv[1], max_results=int(sys.argv[2])), ensure_ascii=False))`
+	output, err := exec.CommandContext(ctx, "python3", "-c", script, query, strconv.Itoa(count)).Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-
-	output := stdout.String()
-	if output == "" || output == "[]" {
-		return nil, fmt.Errorf("ddgs returned empty results")
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 78 {
+			return nil, missingDependency
+		}
+		return nil, reason(err)
 	}
-
 	var rawResults []map[string]any
-	if err := json.Unmarshal([]byte(output), &rawResults); err != nil {
-		return nil, fmt.Errorf("ddgs: parse failed: %w", err)
+	if json.Unmarshal(output, &rawResults) != nil || rawResults == nil {
+		return nil, invalidResponse
 	}
-
-	if len(rawResults) == 0 {
-		return nil, fmt.Errorf("ddgs returned empty results")
-	}
-
 	results := make([]SearchResult, 0, len(rawResults))
 	for _, r := range rawResults {
 		title, _ := r["title"].(string)
@@ -118,63 +135,55 @@ func searchWithDDGS(ctx context.Context, query string, count int) ([]SearchResul
 // DDG Lite (HTML scraping)
 // ---------------------------------------------------------------------------
 
-func searchWithDDGLite(query string, count int) ([]SearchResult, error) {
-	cmd := exec.Command("curl", "-s", "-L",
+func searchWithDDGLite(ctx context.Context, query string, count int) ([]SearchResult, error) {
+	args := []string{"-s", "-L",
 		"https://lite.duckduckgo.com/lite/",
-		"-d", "q="+urlEncode(query),
+		"-d", "q=" + urlEncode(query),
 		"-d", "kl=cn-zh",
-		"--max-time", "10",
-	)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = nil
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("curl ddg lite failed: %w", err)
+		"--max-time", "10"}
+	body, err := searchCurl(ctx, args...)
+	if err != nil {
+		return nil, err
 	}
 
-	output := stdout.String()
-	if output == "" {
-		return nil, fmt.Errorf("ddg lite returned empty response")
-	}
-
-	// Detect captcha
-	if strings.Contains(output, "challenge-form") ||
-		strings.Contains(output, "anomaly-modal") ||
-		strings.Contains(output, "confirm this search was made by a human") {
-		return nil, fmt.Errorf("ddg lite returned captcha/challenge page")
-	}
-
-	return parseDDGLiteResults(output, count), nil
+	return readDDGLite(string(body), count)
 }
 
-func parseDDGLiteResults(html string, count int) []SearchResult {
-	linkRe := regexp.MustCompile(`<a[^>]*class="result__a"[^>]*href="([^"]*)"[^>]*>(.*?)</a>`)
-	snippetRe := regexp.MustCompile(`<a[^>]*class="result__snippet"[^>]*>(.*?)</a>`)
-
-	links := linkRe.FindAllStringSubmatch(html, -1)
-	snippets := snippetRe.FindAllStringSubmatch(html, -1)
-
-	n := len(links)
-	if n > count {
-		n = count
+func readDDGLite(output string, count int) ([]SearchResult, error) {
+	if strings.Contains(output, "challenge-form") || strings.Contains(output, "anomaly-modal") || strings.Contains(output, "confirm this search was made by a human") {
+		return nil, challenge
 	}
+	rows := parseDDGLiteResults(output, count)
+	if len(rows) == 0 && !strings.Contains(output, "No results found") && !strings.Contains(output, "no-results") {
+		return nil, invalidResponse
+	}
+	return rows, nil
+}
 
-	results := make([]SearchResult, 0, n)
-	for i := 0; i < n; i++ {
-		r := SearchResult{
-			URL:    links[i][1],
-			Title:  utils.StripHTMLTags(links[i][2]),
-			Source: "ddg-lite",
+var (
+	liteLink    = regexp.MustCompile(`(?is)<a\b([^>]*\sclass=["'](?:result__a|result-link)["'][^>]*)>(.*?)</a>`)
+	liteHref    = regexp.MustCompile(`(?i)\shref=["']([^"']+)["']`)
+	liteSnippet = regexp.MustCompile(`(?is)<(?:a|td)\b[^>]*\sclass=["'](?:result__snippet|result-snippet)["'][^>]*>(.*?)</(?:a|td)>`)
+)
+
+func parseDDGLiteResults(page string, count int) []SearchResult {
+	links := liteLink.FindAllStringSubmatch(page, count)
+	snippets := liteSnippet.FindAllStringSubmatch(page, count)
+	var results []SearchResult
+	for i, link := range links {
+		href := liteHref.FindStringSubmatch(link[1])
+		if href == nil {
+			continue
 		}
+		target := html.UnescapeString(href[1])
+		if u, err := url.Parse(target); err == nil && u.Path == "/l/" && (u.Hostname() == "duckduckgo.com" || u.Hostname() == "lite.duckduckgo.com") {
+			target = u.Query().Get("uddg")
+		}
+		r := SearchResult{URL: target, Title: utils.StripHTMLTags(link[2]), Source: "ddg-lite"}
 		if i < len(snippets) {
 			r.Snippet = utils.StripHTMLTags(snippets[i][1])
 		}
 		results = append(results, r)
-	}
-
-	if len(results) == 0 {
-		return nil
 	}
 	return results
 }
@@ -183,7 +192,7 @@ func parseDDGLiteResults(html string, count int) []SearchResult {
 // SearXNG
 // ---------------------------------------------------------------------------
 
-func searchWithSearXNG(baseURL, proxy, query string, count int) ([]SearchResult, error) {
+func searchWithSearXNG(ctx context.Context, baseURL, proxy, query string, count int) ([]SearchResult, error) {
 	reqURL := fmt.Sprintf("%s/search?q=%s&format=json&limit=%d",
 		strings.TrimRight(baseURL, "/"), urlEncode(query), count)
 
@@ -195,35 +204,26 @@ func searchWithSearXNG(baseURL, proxy, query string, count int) ([]SearchResult,
 		args = append(args, "--proxy", proxy)
 	}
 
-	cmd := exec.Command("curl", args...)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = nil
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("searxng request failed: %w", err)
-	}
-
-	output := stdout.String()
-	if output == "" {
-		return nil, fmt.Errorf("searxng: empty response")
+	body, err := searchCurl(ctx, args...)
+	if err != nil {
+		return nil, err
 	}
 
 	var resp struct {
-		Results []struct {
+		Unresponsive []json.RawMessage `json:"unresponsive_engines"`
+		Error        any               `json:"error"`
+		Results      []struct {
 			Title   string `json:"title"`
 			URL     string `json:"url"`
 			Content string `json:"content"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal([]byte(output), &resp); err != nil {
-		return nil, fmt.Errorf("searxng: parse response failed: %w", err)
+	if json.Unmarshal(body, &resp) != nil || resp.Results == nil {
+		return nil, invalidResponse
 	}
-
-	if len(resp.Results) == 0 {
-		return nil, fmt.Errorf("searxng: no results")
+	if len(resp.Results) == 0 && (len(resp.Unresponsive) > 0 || resp.Error != nil) {
+		return nil, upstreamUnavailable
 	}
-
 	results := make([]SearchResult, 0, len(resp.Results))
 	for _, r := range resp.Results {
 		results = append(results, SearchResult{Title: r.Title, URL: r.URL, Snippet: r.Content, Source: "searxng"})
@@ -235,7 +235,7 @@ func searchWithSearXNG(baseURL, proxy, query string, count int) ([]SearchResult,
 // Exa AI Search
 // ---------------------------------------------------------------------------
 
-func searchWithExa(apiKey, query string, count int) ([]SearchResult, error) {
+func searchWithExa(ctx context.Context, apiKey, query string, count int) ([]SearchResult, error) {
 	payload, _ := json.Marshal(map[string]any{
 		"query":      query,
 		"numResults": count,
@@ -247,24 +247,15 @@ func searchWithExa(apiKey, query string, count int) ([]SearchResult, error) {
 		},
 	})
 
-	cmd := exec.Command("curl", "-s", "-L",
+	args := []string{"-s", "-L",
 		"https://api.exa.ai/search",
 		"-H", "Content-Type: application/json",
-		"-H", "x-api-key: "+apiKey,
+		"-H", "x-api-key: " + apiKey,
 		"-d", string(payload),
-		"--max-time", "15",
-	)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = nil
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("exa search failed: %w", err)
-	}
-
-	output := stdout.String()
-	if output == "" {
-		return nil, fmt.Errorf("exa: empty response")
+		"--max-time", "15"}
+	body, err := searchCurl(ctx, args...)
+	if err != nil {
+		return nil, err
 	}
 
 	var resp struct {
@@ -275,14 +266,9 @@ func searchWithExa(apiKey, query string, count int) ([]SearchResult, error) {
 			Score float64 `json:"score"`
 		} `json:"results"`
 	}
-	if err := json.Unmarshal([]byte(output), &resp); err != nil {
-		return nil, fmt.Errorf("exa: parse response failed: %w", err)
+	if json.Unmarshal(body, &resp) != nil || resp.Results == nil {
+		return nil, invalidResponse
 	}
-
-	if len(resp.Results) == 0 {
-		return nil, fmt.Errorf("exa: no results")
-	}
-
 	results := make([]SearchResult, 0, len(resp.Results))
 	for _, r := range resp.Results {
 		results = append(results, SearchResult{Title: r.Title, URL: r.URL, Snippet: r.Text, Source: "exa"})

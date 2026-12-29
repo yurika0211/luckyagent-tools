@@ -497,7 +497,7 @@ func TestManagerQuickSearchDiagnosticsAllFail(t *testing.T) {
 	if strings.Join(result.Tried, ",") != "bad1,empty" {
 		t.Fatalf("unexpected tried engines: %v", result.Tried)
 	}
-	if len(result.Errors) != 2 || !strings.Contains(result.Errors[0], "fail1") || !strings.Contains(result.Errors[1], "no results") {
+	if len(result.Errors) != 2 || result.Errors[0] != "bad1: request_failed" || result.Errors[1] != "empty: no_results" {
 		t.Fatalf("unexpected errors: %v", result.Errors)
 	}
 }
@@ -1715,7 +1715,7 @@ func TestSearchCacheClearConcurrent(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSearchWithBraveMock(t *testing.T) {
-	_, err := searchWithBrave("invalid-key", "", "test query", 5)
+	_, err := searchWithBrave(context.Background(), "invalid-key", "", "test query", 5)
 	if err == nil {
 		t.Error("expected error with invalid API key")
 	}
@@ -1732,14 +1732,14 @@ func TestSearchWithDDGSMock(t *testing.T) {
 }
 
 func TestSearchWithDDGLiteMock(t *testing.T) {
-	_, err := searchWithDDGLite("test query", 5)
+	_, err := searchWithDDGLite(context.Background(), "test query", 5)
 	if err != nil {
 		t.Logf("searchWithDDGLite error (expected in restricted env): %v", err)
 	}
 }
 
 func TestSearchWithSearXNGMock(t *testing.T) {
-	_, err := searchWithSearXNG("http://localhost:9999", "", "test query", 5)
+	_, err := searchWithSearXNG(context.Background(), "http://localhost:9999", "", "test query", 5)
 	if err == nil {
 		t.Error("expected error with non-existent SearXNG instance")
 	}
@@ -1747,7 +1747,7 @@ func TestSearchWithSearXNGMock(t *testing.T) {
 }
 
 func TestSearchWithExaMock(t *testing.T) {
-	_, err := searchWithExa("invalid-key", "test query", 5)
+	_, err := searchWithExa(context.Background(), "invalid-key", "test query", 5)
 	if err == nil {
 		t.Error("expected error with invalid API key")
 	}

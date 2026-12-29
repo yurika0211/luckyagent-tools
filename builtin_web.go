@@ -94,7 +94,7 @@ func WebSearchTool(cfg *WebSearchConfig) *Tool {
 			if err := exec.Sandbox.ValidateToolArgs("web_search", args); err != nil {
 				return ToolCallResult{}, err
 			}
-			out, err := handleWebSearch(cfg, args)
+			out, err := handleWebSearchContext(exec.Context, cfg, args)
 			return ToolCallResult{Output: out}, err
 		},
 		ParallelSafe: true,
@@ -103,6 +103,13 @@ func WebSearchTool(cfg *WebSearchConfig) *Tool {
 }
 
 func handleWebSearch(cfg *WebSearchConfig, args map[string]any) (string, error) {
+	return handleWebSearchContext(context.Background(), cfg, args)
+}
+
+func handleWebSearchContext(ctx context.Context, cfg *WebSearchConfig, args map[string]any) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	opts, err := parseWebSearchOptions(cfg, args)
 	if err != nil {
 		return "", err
@@ -115,19 +122,19 @@ func handleWebSearch(cfg *WebSearchConfig, args map[string]any) (string, error) 
 		provider = "brave"
 	}
 	if opts.Mode == "deep" {
-		return handleDeepSearchWithOptions(cfg, opts, provider)
+		return handleDeepSearchWithOptions(ctx, cfg, opts, provider)
 	}
 
 	manager := searchpkg.NewManager(buildSearchManagerConfig(cfg, provider))
-	searchCtx, cancel := context.WithTimeout(context.Background(), webSearchTimeout)
+	searchCtx, cancel := context.WithTimeout(ctx, webSearchTimeout)
 	defer cancel()
 	result := manager.QuickSearchDiagnostics(searchCtx, opts.Query, opts.Count)
 	result.Results = sanitizeSearchResults(result.Results, opts.Count)
+	if len(result.Results) == 0 {
+		return webSearchFailure(opts, provider, result.Status, result.Errors, result.Tried)
+	}
 	if opts.Format == "json" {
 		return formatWebSearchJSON(opts, provider, result)
-	}
-	if len(result.Results) == 0 {
-		return formatQuickSearchFailure(opts.Query, result, opts.Verbose), nil
 	}
 	out := formatEntries(opts.Query, toSearchEntries(result.Results), opts.Count)
 	label := ""
@@ -214,22 +221,20 @@ func handleDeepSearch(cfg *WebSearchConfig, query string, count int, provider st
 	if opts.Count <= 0 {
 		opts.Count = defaultWebSearchCount
 	}
-	return handleDeepSearchWithOptions(cfg, opts, provider)
+	return handleDeepSearchWithOptions(context.Background(), cfg, opts, provider)
 }
 
-func handleDeepSearchWithOptions(cfg *WebSearchConfig, opts webSearchOptions, provider string) (string, error) {
+func handleDeepSearchWithOptions(ctx context.Context, cfg *WebSearchConfig, opts webSearchOptions, provider string) (string, error) {
 	manager := searchpkg.NewManager(buildSearchManagerConfig(cfg, provider))
-	searchCtx, cancel := context.WithTimeout(context.Background(), webSearchTimeout)
+	searchCtx, cancel := context.WithTimeout(ctx, webSearchTimeout)
 	defer cancel()
 	dr, err := manager.DeepSearch(searchCtx, opts.Query, opts.Count)
-	if dr != nil {
-		dr.Results = sanitizeSearchResults(dr.Results, opts.Count)
+	dr.Results = sanitizeSearchResults(dr.Results, opts.Count)
+	if err != nil || len(dr.Results) == 0 {
+		return webSearchFailure(opts, provider, dr.Status, dr.Errors, nil)
 	}
 	if opts.Format == "json" {
 		return formatDeepSearchJSON(opts, provider, dr)
-	}
-	if err != nil || dr == nil || len(dr.Results) == 0 {
-		return formatDeepSearchFailure(opts.Query, dr, opts.Verbose), nil
 	}
 	out := searchpkg.FormatDeepResults(opts.Query, dr)
 	if opts.Verbose {
@@ -366,34 +371,20 @@ func titleFromURL(rawURL string) string {
 	return rawURL
 }
 
-func formatQuickSearchFailure(query string, result *searchpkg.QuickSearchResult, verbose bool) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("No results found for '%s'\n", query))
-	if result != nil && len(result.Tried) > 0 {
-		b.WriteString("Tried: " + strings.Join(result.Tried, ", ") + "\n")
+// The agent may discard tool output on errors, so report the reason on both channels.
+func webSearchFailure(opts webSearchOptions, provider string, status searchpkg.SearchStatus, diagnostics, tried []string) (string, error) {
+	if status == searchpkg.SearchSuccess {
+		status = searchpkg.SearchFiltered
 	}
-	if verbose && result != nil && len(result.Errors) > 0 {
-		b.WriteString("Errors:\n")
-		for _, e := range result.Errors {
-			b.WriteString("  - " + e + "\n")
-		}
+	failure := status.Failure(diagnostics)
+	if opts.Format != "json" {
+		return failure.Error(), failure
 	}
-	return strings.TrimRight(b.String(), "\n")
-}
-
-func formatDeepSearchFailure(query string, result *searchpkg.DeepSearchResult, verbose bool) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("No results found for '%s'\n", query))
-	if result != nil && len(result.Sources) > 0 {
-		b.WriteString("Sources: " + strings.Join(result.Sources, ", ") + "\n")
+	data, err := formatSearchJSON(opts, provider, status, nil, diagnostics, tried)
+	if err != nil {
+		return "", err
 	}
-	if verbose && result != nil && len(result.Errors) > 0 {
-		b.WriteString("Errors:\n")
-		for _, e := range result.Errors {
-			b.WriteString("  - " + e + "\n")
-		}
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return data, failure
 }
 
 func formatSearchAttempts(result *searchpkg.QuickSearchResult) string {
@@ -416,42 +407,46 @@ func formatSearchAttempts(result *searchpkg.QuickSearchResult) string {
 }
 
 func formatWebSearchJSON(opts webSearchOptions, provider string, result *searchpkg.QuickSearchResult) (string, error) {
-	payload := map[string]any{
-		"query":    opts.Query,
-		"mode":     opts.Mode,
-		"provider": provider,
-		"results":  result.Results,
-		"tried":    result.Tried,
-		"errors":   result.Errors,
-		"next":     "use web_fetch on selected URLs before quoting or relying on page content",
-	}
-	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return formatSearchJSON(opts, provider, result.Status, result.Results, result.Errors, result.Tried)
 }
 
 func formatDeepSearchJSON(opts webSearchOptions, provider string, result *searchpkg.DeepSearchResult) (string, error) {
+	return formatSearchJSON(opts, provider, result.Status, result.Results, result.Errors, result.Sources)
+}
+
+func formatSearchJSON(opts webSearchOptions, provider string, status searchpkg.SearchStatus, rows []searchpkg.SearchResult, diagnostics, engines []string) (string, error) {
+	if len(rows) > 0 {
+		status = searchpkg.SearchSuccess
+	} else {
+		rows = []searchpkg.SearchResult{}
+		if status == "" {
+			status = searchpkg.SearchUnavailable
+		}
+		if sourceDisplayName(provider) == "" {
+			provider = "unknown"
+		}
+	}
 	payload := map[string]any{
-		"query":    opts.Query,
 		"mode":     opts.Mode,
 		"provider": provider,
-		"results":  []searchpkg.SearchResult{},
-		"sources":  []string{},
-		"errors":   []string{},
-		"next":     "use web_fetch on selected URLs before quoting or relying on page content",
+		"status":   status,
+		"results":  rows,
+		"errors":   diagnostics,
 	}
-	if result != nil {
-		payload["results"] = result.Results
-		payload["sources"] = result.Sources
-		payload["errors"] = result.Errors
+	if status == searchpkg.SearchSuccess {
+		payload["query"] = opts.Query
+		payload["next"] = "use web_fetch on selected URLs before quoting or relying on page content"
+	}
+	if opts.Mode == "deep" {
+		if engines == nil {
+			engines = []string{}
+		}
+		payload["sources"] = engines
+	} else {
+		payload["tried"] = engines
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
+	return string(data), err
 }
 
 func resolveBraveAPIKey(cfg *WebSearchConfig) string {

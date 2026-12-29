@@ -12,6 +12,22 @@ This batch addresses tools issues #23, #25 and #24. Runtime config uses the same
 | `web_fetch` | 30 seconds | 120 seconds | The `timeout` argument bounds the extraction/fallback chain. Incomplete responses return `status=partial`, `bytes_read`, available content and a non-nil error. A timeout without captured bytes returns `status=timeout`. |
 | `web_search` | 8 seconds | unchanged | Empty search results are not evidence of a timeout. |
 
+For `web_search`, quick and deep mode share the caller's deadline with an
+eight-second upper bound. The following outcomes apply to text and JSON.
+
+| JSON status | Gateway success | Meaning |
+| --- | --- | --- |
+| `success` | true | At least one usable HTTP(S) link, even if other engines failed. |
+| `filtered` | false | Engines returned entries but none had a usable link. |
+| `no_results` | false | At least one valid empty response and no result entries. |
+| `unavailable` | false | No engine provided a usable response. |
+
+Failure returns a non-nil error with per-engine codes, such as `http_429`,
+`timeout`, `challenge`, or `dependency_missing`. JSON includes `results: []`
+and `errors` and omits the query and follow-up fetch hint. A valid empty
+response from one engine can coexist with errors from others. Only usable
+results enter the cache or count as deep-search sources.
+
 Use `terminal` with `background=true` for long builds/tests. Background task
 polling does not kill a command when its wait ends. The foreground 900-second
 cap still clamps larger requests; it is not the default. `killed=true` means

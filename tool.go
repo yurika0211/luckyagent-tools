@@ -142,6 +142,9 @@ type Rect struct {
 // ExecutionContext carries request-local execution metadata to context-aware
 // tools. Context is always non-nil when dispatched through the registry.
 type ExecutionContext struct {
+	// Bound by the host registry only, never read from model-supplied arguments.
+	imageRefs *imageRefs
+	readCwd   string
 	Context   context.Context
 	SessionID string
 	Source    string
@@ -238,10 +241,11 @@ func ToOpenAIName(name string) string {
 
 // Registry 管理所有已注册的工具
 type Registry struct {
-	mu       sync.RWMutex
-	tools    map[string]*Tool
-	aliases  map[string]map[string]struct{}
-	permConf map[string]PermissionLevel // 工具权限覆盖配置
+	imageRefs imageRefs
+	mu        sync.RWMutex
+	tools     map[string]*Tool
+	aliases   map[string]map[string]struct{}
+	permConf  map[string]PermissionLevel // 工具权限覆盖配置
 }
 
 // NewRegistry 创建工具注册表
@@ -441,24 +445,7 @@ func (r *Registry) executableTool(name string) (*Tool, error) {
 // CallDetailedWithContext dispatches a tool while preserving request-local
 // context. Context-aware handlers take precedence over legacy handlers.
 func (r *Registry) CallDetailedWithContext(name string, args map[string]any, exec ExecutionContext) (ToolCallResult, error) {
-	t, err := r.executableTool(name)
-	if err != nil {
-		return ToolCallResult{}, err
-	}
-	if exec.Context == nil {
-		exec.Context = context.Background()
-	}
-	if t.ContextDetailedHandler != nil {
-		return t.ContextDetailedHandler(exec, args)
-	}
-	if t.DetailedHandler != nil {
-		return t.DetailedHandler(args)
-	}
-	if t.Handler == nil {
-		return ToolCallResult{}, fmt.Errorf("tool %s handler not configured", name)
-	}
-	out, err := t.Handler(args)
-	return ToolCallResult{Output: out}, err
+	return r.CallDetailedWithShellExecutionContext(name, args, nil, exec)
 }
 
 // ShellContext 提供 shell 环境状态给工具调用
@@ -499,7 +486,15 @@ func (r *Registry) CallDetailedWithShellExecutionContext(name string, args map[s
 		exec.Context = context.Background()
 	}
 	if t.ContextDetailedHandler != nil {
-		return t.ContextDetailedHandler(exec, args)
+		exec.imageRefs = &r.imageRefs
+		if sc != nil {
+			exec.readCwd = sc.Cwd
+		}
+		result, err := t.ContextDetailedHandler(exec, args)
+		if hint, ok := err.(*imageHandoff); ok {
+			r.imageRefs.bind(exec, hint)
+		}
+		return result, err
 	}
 	if t.DetailedHandler != nil {
 		return t.DetailedHandler(args)

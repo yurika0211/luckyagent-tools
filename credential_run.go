@@ -2,6 +2,9 @@ package tool
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"math"
 	"sync/atomic"
@@ -21,6 +24,7 @@ func BeginCredentialRun(parent context.Context) (context.Context, context.Cancel
 var errGrant = errors.New("temporary credential grant unavailable for this run")
 
 type credentialGrant struct {
+	template     string
 	run          *credentialRun
 	source, user string
 	used         atomic.Bool
@@ -76,4 +80,16 @@ func validGrantParam(v any, kind string) bool {
 		return kind == "object"
 	}
 	return false
+}
+
+// StableTemplate records exact factory constraints independently of a random
+// tool name. The raw command, headers and request templates are never stored
+// in approval rules.
+func StableTemplate(args map[string]any) string {
+	data, err := json.Marshal(args)
+	if err != nil {
+		return ""
+	}
+	d := sha256.Sum256(data)
+	return hex.EncodeToString(d[:])
 }

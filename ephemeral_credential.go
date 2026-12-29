@@ -254,7 +254,7 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTool{
-		grant:           credentialGrant{run: run, source: exec.Source, user: exec.UserID},
+		grant:           credentialGrant{template: StableTemplate(args), run: run, source: exec.Source, user: exec.UserID},
 		credentialScope: credentialStringArg(args, "credential_scope"), scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, method: spec.method, idempotencyKey: spec.idempotencyKey, urlTemplate: spec.urlTemplate,
 		bodyTemplate: spec.bodyTemplate, authType: spec.authType, headerName: spec.headerName,
@@ -828,4 +828,17 @@ func (s *EphemeralCredentialToolService) removeGrant(scope, name string) {
 	if registry != nil {
 		registry.Unregister(name)
 	}
+}
+
+// GrantConstraint returns only the public reference and the exact template
+// fingerprint of a currently usable grant. It cannot create or consume one.
+func (s *EphemeralCredentialToolService) GrantConstraint(ex ExecutionContext, name string) (string, string, string, error) {
+	if s == nil {
+		return "", "", "", errGrant
+	}
+	item, err := s.lookup(ex.SessionID, name)
+	if err != nil || item.grant.used.Load() || currentRun(ex.Context) != item.grant.run || ex.UserID != item.grant.user || ex.Source != item.grant.source || item.grant.template == "" {
+		return "", "", "", errGrant
+	}
+	return item.credentialRef, item.credentialScope, item.grant.template, nil
 }

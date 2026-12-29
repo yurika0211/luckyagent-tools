@@ -60,7 +60,7 @@ var ephemeralTemplateToken = regexp.MustCompile(`\{([A-Za-z][A-Za-z0-9_]*)\}`)
 // weakening the production public-address validation.
 var ephemeralCredentialURLValidator = validateFetchURL
 
-// EphemeralCredentialToolService creates short-lived, session-scoped HTTP
+// EphemeralCredentialToolService creates single-use, run-scoped HTTP
 // tools. The generated tool stores only a credential reference; it never
 // stores the decrypted credential value.
 type EphemeralCredentialToolService struct {
@@ -71,6 +71,7 @@ type EphemeralCredentialToolService struct {
 }
 
 type ephemeralCredentialTool struct {
+	grant           credentialGrant
 	credentialScope string
 	scope           string
 	name            string
@@ -115,7 +116,7 @@ func (s *EphemeralCredentialToolService) RegisterTools(r *Registry) {
 func (s *EphemeralCredentialToolService) factoryTool() *Tool {
 	t := &Tool{
 		Name:        ephemeralCredentialFactoryName,
-		Description: "Create a short-lived session-scoped HTTP tool backed by a stored credential. The credential stays inside the tool executor and is never returned to the model. Use only declarative HTTP templates; no scripts or shell commands.",
+		Description: "Create a single-use, run-scoped HTTP tool backed by a stored credential. The credential stays inside the tool executor and is never returned to the model. Use only declarative HTTP templates; no scripts or shell commands.",
 		Category:    CatBuiltin,
 		Source:      "builtin",
 		Permission:  PermApprove,
@@ -165,7 +166,9 @@ func (s *EphemeralCredentialToolService) VisibleTools(scope string) []map[string
 	s.mu.Lock()
 	items := make([]*ephemeralCredentialTool, 0, len(s.tools[scope]))
 	for _, item := range s.tools[scope] {
-		items = append(items, item)
+		if !item.grant.used.Load() {
+			items = append(items, item)
+		}
 	}
 	s.mu.Unlock()
 	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
@@ -236,6 +239,10 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 	if err != nil {
 		return ToolCallResult{}, err
 	}
+	run := currentRun(exec.Context)
+	if run == nil {
+		return ToolCallResult{}, errGrant
+	}
 	s.mu.Lock()
 	if s.registry == nil {
 		s.mu.Unlock()
@@ -247,6 +254,7 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTool{
+		grant:           credentialGrant{run: run, source: exec.Source, user: exec.UserID},
 		credentialScope: credentialStringArg(args, "credential_scope"), scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, method: spec.method, idempotencyKey: spec.idempotencyKey, urlTemplate: spec.urlTemplate,
 		bodyTemplate: spec.bodyTemplate, authType: spec.authType, headerName: spec.headerName,
@@ -257,6 +265,11 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 	registry := s.registry
 	s.mu.Unlock()
 	registry.Register(item.asToolBound(s))
+	context.AfterFunc(run.lifetime, func() { s.removeGrant(scope, name) })
+	if run.lifetime.Err() != nil {
+		s.removeGrant(scope, name)
+		return ToolCallResult{}, errGrant
+	}
 	return ToolCallResult{Output: fmt.Sprintf("Temporary credential tool created. tool_name=%s name=%s credential_ref=%s idempotency_key=%s expires_at=%s", item.name, item.displayName, item.credentialRef, item.idempotencyKey, item.expiresAt.UTC().Format(time.RFC3339))}, nil
 }
 
@@ -342,7 +355,7 @@ func parseEphemeralCredentialSpec(args map[string]any) (parsedEphemeralSpec, err
 		return spec, err
 	}
 	ttlSeconds := credentialIntArg(args, "ttl_seconds", int(ephemeralCredentialDefaultTTL/time.Second))
-	if ttlSeconds <= 0 || time.Duration(ttlSeconds)*time.Second > ephemeralCredentialMaxTTL {
+	if ttlSeconds <= 0 || ttlSeconds > int(ephemeralCredentialMaxTTL/time.Second) {
 		return spec, fmt.Errorf("ttl_seconds must be between 1 and %d", int(ephemeralCredentialMaxTTL/time.Second))
 	}
 	spec.ttl = time.Duration(ttlSeconds) * time.Second
@@ -364,6 +377,10 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	if err != nil {
 		return ToolCallResult{}, err
 	}
+	if err := item.grant.claim(exec, item.expiresAt, args, item.parameters); err != nil {
+		return ToolCallResult{}, err
+	}
+	defer s.removeGrant(scope, name)
 	rawURL, err := renderURLTemplate(item.urlTemplate, args, item.parameters)
 	if err != nil {
 		return ToolCallResult{}, err
@@ -505,7 +522,7 @@ func (s *EphemeralCredentialToolService) expire(scope string, now time.Time) []s
 	}
 	var expired []string
 	for name, item := range items {
-		if !now.Before(item.expiresAt) {
+		if !now.Before(item.expiresAt) || item.grant.run == nil || item.grant.run.lifetime.Err() != nil {
 			delete(items, name)
 			expired = append(expired, name)
 		}
@@ -798,4 +815,17 @@ func (e *ephemeralCredentialTool) asToolBound(service *EphemeralCredentialToolSe
 		return service.execute(exec, e.scope, e.name, args)
 	}
 	return t
+}
+
+func (s *EphemeralCredentialToolService) removeGrant(scope, name string) {
+	s.mu.Lock()
+	delete(s.tools[scope], name)
+	if len(s.tools[scope]) == 0 {
+		delete(s.tools, scope)
+	}
+	registry := s.registry
+	s.mu.Unlock()
+	if registry != nil {
+		registry.Unregister(name)
+	}
 }

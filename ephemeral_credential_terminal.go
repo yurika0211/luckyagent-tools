@@ -38,6 +38,7 @@ type EphemeralCredentialTerminalToolService struct {
 }
 
 type ephemeralCredentialTerminalTool struct {
+	grant         credentialGrant
 	scope         string
 	name          string
 	displayName   string
@@ -72,7 +73,7 @@ func (s *EphemeralCredentialTerminalToolService) RegisterTools(r *Registry) {
 func (s *EphemeralCredentialTerminalToolService) factoryTool() *Tool {
 	return &Tool{
 		Name:        ephemeralCredentialTerminalFactoryName,
-		Description: "Create a short-lived session-scoped terminal tool backed by a stored credential. The secret is injected only into one controlled child process environment and is never put in command arguments, shell session state, tool output, or logs.",
+		Description: "Create a single-use, run-scoped terminal tool backed by a stored credential. The secret is injected only into one controlled child process environment and is never put in command arguments, shell session state, tool output, or logs.",
 		Category:    CatBuiltin,
 		Source:      "builtin",
 		Permission:  PermApprove,
@@ -101,7 +102,9 @@ func (s *EphemeralCredentialTerminalToolService) VisibleTools(scope string) []ma
 	s.mu.Lock()
 	items := make([]*ephemeralCredentialTerminalTool, 0, len(s.tools[scope]))
 	for _, item := range s.tools[scope] {
-		items = append(items, item)
+		if !item.grant.used.Load() {
+			items = append(items, item)
+		}
 	}
 	s.mu.Unlock()
 	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
@@ -157,6 +160,10 @@ func (s *EphemeralCredentialTerminalToolService) create(execCtx ExecutionContext
 	if err != nil {
 		return ToolCallResult{}, err
 	}
+	run := currentRun(execCtx.Context)
+	if run == nil {
+		return ToolCallResult{}, errGrant
+	}
 	s.mu.Lock()
 	if s.registry == nil {
 		s.mu.Unlock()
@@ -168,6 +175,7 @@ func (s *EphemeralCredentialTerminalToolService) create(execCtx ExecutionContext
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTerminalTool{
+		grant: credentialGrant{run: run, source: execCtx.Source, user: execCtx.UserID},
 		scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, command: spec.command, envName: spec.envName,
 		parameters: spec.parameters, expiresAt: time.Now().Add(spec.ttl), timeout: spec.timeout,
@@ -176,6 +184,11 @@ func (s *EphemeralCredentialTerminalToolService) create(execCtx ExecutionContext
 	registry := s.registry
 	s.mu.Unlock()
 	registry.Register(item.asToolBound(s))
+	context.AfterFunc(run.lifetime, func() { s.removeGrant(scope, name) })
+	if run.lifetime.Err() != nil {
+		s.removeGrant(scope, name)
+		return ToolCallResult{}, errGrant
+	}
 	return ToolCallResult{Output: fmt.Sprintf("Temporary credential terminal tool created. tool_name=%s name=%s credential_ref=%s env_name=%s expires_at=%s", item.name, item.displayName, item.credentialRef, item.envName, item.expiresAt.UTC().Format(time.RFC3339))}, nil
 }
 
@@ -224,7 +237,7 @@ func parseEphemeralCredentialTerminalSpec(args map[string]any) (parsedEphemeralC
 		return spec, err
 	}
 	ttlSeconds := credentialIntArg(args, "ttl_seconds", int(ephemeralCredentialTerminalDefaultTTL/time.Second))
-	if ttlSeconds <= 0 || time.Duration(ttlSeconds)*time.Second > ephemeralCredentialTerminalMaxTTL {
+	if ttlSeconds <= 0 || ttlSeconds > int(ephemeralCredentialTerminalMaxTTL/time.Second) {
 		return spec, fmt.Errorf("ttl_seconds must be between 1 and %d", int(ephemeralCredentialTerminalMaxTTL/time.Second))
 	}
 	spec.ttl = time.Duration(ttlSeconds) * time.Second
@@ -276,6 +289,10 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 	if err != nil {
 		return ToolCallResult{}, err
 	}
+	if err := item.grant.claim(execCtx, item.expiresAt, args, item.parameters); err != nil {
+		return ToolCallResult{}, err
+	}
+	defer s.removeGrant(scope, name)
 	command, err := renderEphemeralTerminalCommand(item.command, args, item.parameters)
 	if err != nil {
 		return ToolCallResult{}, err
@@ -284,12 +301,20 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 	if requestCtx == nil {
 		requestCtx = context.Background()
 	}
+	requestCtx, expire := context.WithDeadline(requestCtx, item.expiresAt)
+	defer expire()
 	commandCtx, cancel := context.WithTimeout(requestCtx, item.timeout)
 	defer cancel()
 	workdir, _ := args["_cwd"].(string)
 	var output string
 	resolver := credentialResolver{provider: s.resolver}
 	err = resolver.withCredential(commandCtx, item.credentialRef, func(secret []byte) error {
+		if _, err := s.lookup(item.scope, item.name); err != nil {
+			return err
+		}
+		if err := commandCtx.Err(); err != nil {
+			return err
+		}
 		cmd, buildErr := buildEphemeralCredentialCommand(commandCtx, execCtx.Sandbox, command, workdir, item.envName, secret)
 		if buildErr != nil {
 			return buildErr
@@ -415,7 +440,7 @@ func (s *EphemeralCredentialTerminalToolService) expire(scope string, now time.T
 	}
 	var expired []string
 	for name, item := range items {
-		if !now.Before(item.expiresAt) {
+		if !now.Before(item.expiresAt) || item.grant.run == nil || item.grant.run.lifetime.Err() != nil {
 			delete(items, name)
 			expired = append(expired, name)
 		}
@@ -469,4 +494,17 @@ func (e *ephemeralCredentialTerminalTool) asToolBound(service *EphemeralCredenti
 		return service.execute(execCtx, e.scope, e.name, args)
 	}
 	return t
+}
+
+func (s *EphemeralCredentialTerminalToolService) removeGrant(scope, name string) {
+	s.mu.Lock()
+	delete(s.tools[scope], name)
+	if len(s.tools[scope]) == 0 {
+		delete(s.tools, scope)
+	}
+	registry := s.registry
+	s.mu.Unlock()
+	if registry != nil {
+		registry.Unregister(name)
+	}
 }

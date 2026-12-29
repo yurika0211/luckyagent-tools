@@ -93,3 +93,30 @@ func StableTemplate(args map[string]any) string {
 	d := sha256.Sum256(data)
 	return hex.EncodeToString(d[:])
 }
+
+type credentialCallKey struct{}
+type credentialCall struct{ name, digest string }
+
+// PinCredentialArguments fixes the host's approved input before pre-tool hooks.
+// Only host metadata added by the gateway is excluded from the comparison.
+func PinCredentialArguments(ctx context.Context, name string, args map[string]any) context.Context {
+	return context.WithValue(ctx, credentialCallKey{}, credentialCall{name, publicCallDigest(args)})
+}
+func publicCallDigest(args map[string]any) string {
+	clean := map[string]any{}
+	for k, v := range args {
+		switch k {
+		case "_cwd", "_env", "_sandbox_mode":
+			continue
+		}
+		clean[k] = v
+	}
+	return StableTemplate(clean)
+}
+func approvedCall(ctx context.Context, name string, args map[string]any) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	p, ok := ctx.Value(credentialCallKey{}).(credentialCall)
+	return !ok || p.name == name && p.digest != "" && p.digest == publicCallDigest(args)
+}

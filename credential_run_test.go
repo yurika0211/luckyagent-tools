@@ -65,3 +65,20 @@ func TestGrantRunOwnership(t *testing.T) {
 		t.Fatal("expired run created grant")
 	}
 }
+
+func TestCredentialHookArgumentDrift(t *testing.T) {
+	args := map[string]any{"query": "work"}
+	ctx := PinCredentialArguments(context.Background(), "tmp", args)
+	args["_cwd"] = "/synthetic"
+	if !approvedCall(ctx, "tmp", args) || approvedCall(ctx, "other", args) {
+		t.Fatal("scope")
+	}
+	args["query"] = "changed"
+	if approvedCall(ctx, "tmp", args) {
+		t.Fatal("post-approval input changed")
+	}
+	var out = credentialOutput{limit: 4}
+	if n, err := out.Write([]byte("synthetic")); err != nil || n != 9 || out.Len() != 4 {
+		t.Fatal("output limit")
+	}
+}

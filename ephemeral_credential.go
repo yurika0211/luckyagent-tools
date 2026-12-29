@@ -241,6 +241,9 @@ func (s *EphemeralCredentialToolService) Close() error {
 }
 
 func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+	if !approvedCall(exec.Context, ephemeralCredentialFactoryName, args) {
+		return ToolCallResult{}, errGrant
+	}
 	scope := strings.TrimSpace(exec.SessionID)
 	if scope == "" {
 		return ToolCallResult{}, fmt.Errorf("temporary credential tools require a session")
@@ -280,7 +283,7 @@ func (s *EphemeralCredentialToolService) create(exec ExecutionContext, args map[
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTool{
-		grant:           credentialGrant{template: StableTemplate(args), run: run, source: exec.Source, user: exec.UserID},
+		grant:           credentialGrant{template: publicCallDigest(args), run: run, source: exec.Source, user: exec.UserID},
 		credentialScope: credentialStringArg(args, "credential_scope"), scope: scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, method: spec.method, idempotencyKey: spec.idempotencyKey, urlTemplate: spec.urlTemplate,
 		bodyTemplate: spec.bodyTemplate, authType: spec.authType, headerName: spec.headerName,
@@ -393,6 +396,9 @@ func parseEphemeralCredentialSpec(args map[string]any) (parsedEphemeralSpec, err
 }
 
 func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, name string, args map[string]any) (ToolCallResult, error) {
+	if !approvedCall(exec.Context, name, args) {
+		return ToolCallResult{}, errGrant
+	}
 	if strings.EqualFold(strings.TrimSpace(exec.Source), "autonomy") {
 		return ToolCallResult{}, fmt.Errorf("temporary credential tools cannot run in background autonomy tasks")
 	}
@@ -724,7 +730,7 @@ func validateCredentialHeaderName(name string) error {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "host", "cookie", "set-cookie", "proxy-authorization", "content-length", "transfer-encoding":
+	case "host", "cookie", "set-cookie", "proxy-authorization", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "origin", "referer", "forwarded", "user-agent", "proxy-connection":
 		return fmt.Errorf("credential header %q is not allowed", name)
 	}
 	return nil
@@ -814,7 +820,7 @@ func renderJSONTemplate(template string, args map[string]any, parameters map[str
 
 func formatEphemeralHTTPResult(resp *http.Response, data []byte, truncated bool) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("HTTP %s\n", resp.Status))
+	b.WriteString(fmt.Sprintf("HTTP %d %s\n", resp.StatusCode, http.StatusText(resp.StatusCode)))
 	if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
 		b.WriteString("Content-Type: " + ct + "\n")
 	}
@@ -870,4 +876,21 @@ func sensitiveHeader(k string) bool {
 		}
 	}
 	return false
+}
+
+// GrantTarget returns only the fixed HTTP method and authority, never a
+// request body, URL parameters or authentication material.
+func (s *EphemeralCredentialToolService) GrantTarget(ex ExecutionContext, name string) string {
+	if _, _, _, err := s.GrantConstraint(ex, name); err != nil {
+		return ""
+	}
+	item, err := s.lookup(ex.SessionID, name)
+	if err != nil {
+		return ""
+	}
+	target, err := url.Parse(item.urlTemplate)
+	if err != nil {
+		return ""
+	}
+	return item.method + " " + target.Scheme + "://" + target.Host
 }

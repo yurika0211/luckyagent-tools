@@ -38,17 +38,18 @@ type EphemeralCredentialTerminalToolService struct {
 }
 
 type ephemeralCredentialTerminalTool struct {
-	grant         credentialGrant
-	scope         string
-	name          string
-	displayName   string
-	description   string
-	credentialRef string
-	command       string
-	envName       string
-	parameters    map[string]Param
-	expiresAt     time.Time
-	timeout       time.Duration
+	credentialScope string
+	grant           credentialGrant
+	scope           string
+	name            string
+	displayName     string
+	description     string
+	credentialRef   string
+	command         string
+	envName         string
+	parameters      map[string]Param
+	expiresAt       time.Time
+	timeout         time.Duration
 }
 
 func NewEphemeralCredentialTerminalToolService(resolver CredentialProvider) *EphemeralCredentialTerminalToolService {
@@ -78,6 +79,7 @@ func (s *EphemeralCredentialTerminalToolService) factoryTool() *Tool {
 		Source:      "builtin",
 		Permission:  PermApprove,
 		Parameters: map[string]Param{
+			"credential_scope": {Type: "string", Description: "Exact approved credential scope, default default."},
 			"credential_ref":   {Type: "string", Description: "Stored credential reference. Never supply the secret itself.", Required: true},
 			"name":             {Type: "string", Description: "Human-readable operation name. The runtime generates the temporary tool name.", Required: true},
 			"description":      {Type: "string", Description: "Short description shown when the temporary tool is available.", Required: true},
@@ -175,8 +177,9 @@ func (s *EphemeralCredentialTerminalToolService) create(execCtx ExecutionContext
 		return ToolCallResult{}, err
 	}
 	item := &ephemeralCredentialTerminalTool{
-		grant: credentialGrant{run: run, source: execCtx.Source, user: execCtx.UserID},
-		scope: scope, name: name, displayName: spec.displayName, description: spec.description,
+		credentialScope: credentialStringArg(args, "credential_scope"),
+		grant:           credentialGrant{run: run, source: execCtx.Source, user: execCtx.UserID},
+		scope:           scope, name: name, displayName: spec.displayName, description: spec.description,
 		credentialRef: spec.credentialRef, command: spec.command, envName: spec.envName,
 		parameters: spec.parameters, expiresAt: time.Now().Add(spec.ttl), timeout: spec.timeout,
 	}
@@ -308,7 +311,17 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 	workdir, _ := args["_cwd"].(string)
 	var output string
 	resolver := credentialResolver{provider: s.resolver}
-	err = resolver.withCredential(commandCtx, item.credentialRef, func(secret []byte) error {
+	resolve := resolver.withCredential
+	if scoped, ok := s.resolver.(interface {
+		WithScopedCredential(context.Context, string, string, func([]byte) error) error
+	}); ok {
+		resolve = func(ctx context.Context, ref string, use func([]byte) error) error {
+			return scoped.WithScopedCredential(ctx, ref, item.credentialScope, use)
+		}
+	} else if item.credentialScope != "" && item.credentialScope != "default" {
+		return ToolCallResult{}, errGrant
+	}
+	err = resolve(commandCtx, item.credentialRef, func(secret []byte) error {
 		if _, err := s.lookup(item.scope, item.name); err != nil {
 			return err
 		}

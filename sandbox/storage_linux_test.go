@@ -9,6 +9,15 @@ import (
 )
 
 func TestPrivateStorage(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	legacy := filepath.Join(userHome, legacyMapDirName)
+	if err := os.Mkdir(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "key.json"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	home := t.TempDir()
 	if err := ProtectStorage(home); err != nil {
 		t.Fatal(err)
@@ -16,6 +25,9 @@ func TestPrivateStorage(t *testing.T) {
 	t.Cleanup(func() { privateHome.Store(nil) })
 	if ProtectStorage(t.TempDir()) == nil {
 		t.Fatal("home changed")
+	}
+	if CheckStorage(filepath.Join(legacy, "key.json"), false) == nil {
+		t.Fatal("legacy map key accessible to a file tool")
 	}
 	work := t.TempDir()
 	t.Setenv("DEMO_TOKEN", "not-inherited")
@@ -38,8 +50,15 @@ func TestPrivateStorage(t *testing.T) {
 		if _, err := os.Stat("/usr/bin/bwrap"); err != nil {
 			t.Skip("kernel integration unavailable")
 		}
+		cmd, err := HostCommand(context.Background(), "/bin/sh", "-c", "test ! -e \"$1\"", "child", filepath.Join(legacy, "key.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("legacy key visible to child: %v %s", err, out)
+		}
 		snap := &Snapshot{Mode: ModeDev}
-		cmd, err := snap.CommandWithEphemeralEnv(context.Background(), `sh -c 'for item in *; do test ! -r "$item" || exit 1; done; test -z "$DEMO_TOKEN" && test "$APPROVED" = yes && echo ok > ordinary'`, work, map[string]string{"APPROVED": "yes"})
+		cmd, err = snap.CommandWithEphemeralEnv(context.Background(), `sh -c 'for item in *; do test ! -r "$item" || exit 1; done; test -z "$DEMO_TOKEN" && test "$APPROVED" = yes && echo ok > ordinary'`, work, map[string]string{"APPROVED": "yes"})
 		if err != nil {
 			t.Fatal(err)
 		}

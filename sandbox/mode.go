@@ -78,7 +78,7 @@ func NewManager(home string) (*Manager, error) {
 	if home == "" {
 		return nil, errors.New("sandbox home is required")
 	}
-	if pinned := privateHome.Load(); pinned != nil && *pinned != filepath.Clean(home) {
+	if pinned := privateHome.Load(); pinned != nil && pinned.runtimeHome != filepath.Clean(home) {
 		return nil, ErrStorage
 	}
 	path := filepath.Join(home, "runtime", "security_mode.json")

@@ -12,7 +12,15 @@ import (
 )
 
 var ErrStorage = errors.New("private storage isolation unavailable or access denied")
-var privateHome atomic.Pointer[string]
+
+type storageScope struct {
+	runtimeHome  string
+	legacyMapDir string
+}
+
+var privateHome atomic.Pointer[storageScope]
+
+const legacyMapDirName = ".tencent-map-mcp"
 
 // ProtectStorage pins the trusted runtime home before tool registration. A
 // different home requires a separate process. Tool arguments cannot change it.
@@ -20,8 +28,12 @@ func ProtectStorage(home string) error {
 	if !filepath.IsAbs(home) || filepath.Dir(filepath.Clean(home)) == filepath.Clean(home) {
 		return ErrStorage
 	}
-	home = filepath.Clean(home)
-	if !privateHome.CompareAndSwap(nil, &home) && *privateHome.Load() != home {
+	scope := storageScope{runtimeHome: filepath.Clean(home)}
+	if userHome, err := os.UserHomeDir(); err == nil && filepath.IsAbs(userHome) &&
+		filepath.Dir(filepath.Clean(userHome)) != filepath.Clean(userHome) {
+		scope.legacyMapDir = filepath.Join(userHome, legacyMapDirName)
+	}
+	if !privateHome.CompareAndSwap(nil, &scope) && *privateHome.Load() != scope {
 		return ErrStorage
 	}
 	return nil
@@ -32,7 +44,12 @@ func privateDirs() []string {
 	if home == nil {
 		return nil
 	}
-	return []string{filepath.Join(*home, "runtime"), filepath.Join(*home, "tokens")}
+	dirs := []string{filepath.Join(home.runtimeHome, "runtime"), filepath.Join(home.runtimeHome, "tokens")}
+	if home.legacyMapDir != "" {
+		// Retained by the one-provider migration as its rollback copy.
+		dirs = append(dirs, home.legacyMapDir)
+	}
+	return dirs
 }
 
 // CheckStorage supplements ordinary filesystem policy, including for dev.
@@ -68,6 +85,9 @@ func checkAliases() error {
 			return ErrStorage
 		}
 		for _, e := range entries {
+			if filepath.Base(dir) == legacyMapDirName && !strings.HasPrefix(e.Name(), "key.json") {
+				continue
+			}
 			if filepath.Base(dir) == "runtime" && !strings.HasPrefix(e.Name(), "credential") && e.Name() != "security_mode.json" {
 				continue
 			}
@@ -110,7 +130,15 @@ func HostCommand(ctx context.Context, argv ...string) (*exec.Cmd, error) {
 	}
 	args := []string{"--die-with-parent", "--new-session", "--unshare-user", "--disable-userns", "--unshare-pid", "--cap-drop", "ALL", "--bind", "/", "/", "--proc", "/proc"}
 	for _, dir := range privateDirs() {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if dir == privateHome.Load().legacyMapDir {
+			fi, err := os.Lstat(dir)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil || !fi.IsDir() {
+				return nil, ErrStorage
+			}
+		} else if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, ErrStorage
 		}
 		real, err := filepath.EvalSymlinks(dir)

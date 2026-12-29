@@ -245,7 +245,7 @@ func parseEphemeralCredentialTerminalSpec(args map[string]any) (parsedEphemeralC
 	}
 	spec.ttl = time.Duration(ttlSeconds) * time.Second
 	timeoutSeconds := credentialIntArg(args, "timeout_seconds", int(ephemeralCredentialTerminalDefaultTimeout/time.Second))
-	if timeoutSeconds <= 0 || time.Duration(timeoutSeconds)*time.Second > ephemeralCredentialTerminalMaxTimeout {
+	if timeoutSeconds <= 0 || timeoutSeconds > int(ephemeralCredentialTerminalMaxTimeout/time.Second) {
 		return spec, fmt.Errorf("timeout_seconds must be between 1 and %d", int(ephemeralCredentialTerminalMaxTimeout/time.Second))
 	}
 	spec.timeout = time.Duration(timeoutSeconds) * time.Second
@@ -332,6 +332,7 @@ func (s *EphemeralCredentialTerminalToolService) execute(execCtx ExecutionContex
 		if buildErr != nil {
 			return buildErr
 		}
+		cmd.WaitDelay = 2 * time.Second
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -395,6 +396,9 @@ func renderEphemeralTerminalCommand(template string, args map[string]any, parame
 			last = end
 			continue
 		}
+		if !standaloneArgument(template, start, end) {
+			return "", errGrant
+		}
 		name := strings.TrimSuffix(strings.TrimPrefix(token, "{"), "}")
 		value, ok := args[name]
 		if !ok || value == nil {
@@ -415,6 +419,9 @@ func validateEphemeralTerminalTemplateParameters(template string, parameters map
 		start, end := match[0], match[1]
 		if start > 0 && template[start-1] == '$' {
 			continue
+		}
+		if !standaloneArgument(template, start, end) {
+			return errGrant
 		}
 		name := template[start+1 : end-1]
 		if _, ok := parameters[name]; !ok {
@@ -533,4 +540,24 @@ func (s *EphemeralCredentialTerminalToolService) GrantConstraint(ex ExecutionCon
 		return "", "", "", errGrant
 	}
 	return item.credentialRef, item.credentialScope, item.grant.template, nil
+}
+
+// Parameterized commands accept complete argument positions only. Complex
+// shell syntax belongs in a separately reviewed fixed script.
+func standaloneArgument(template string, start, end int) bool {
+	if start == 0 || !strings.ContainsAny(template[start-1:start], " \t") || (end < len(template) && !strings.ContainsAny(template[end:end+1], " \t")) {
+		return false
+	}
+	if strings.ContainsAny(template, "\\\n\r<>|;&()`") {
+		return false
+	}
+	quote := rune(0)
+	for _, ch := range template[:start] {
+		if quote == ch {
+			quote = 0
+		} else if quote == 0 && (ch == '\'' || ch == '"') {
+			quote = ch
+		}
+	}
+	return quote == 0
 }

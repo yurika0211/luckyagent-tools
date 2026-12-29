@@ -254,3 +254,32 @@ func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
 	}
 	t.Fatal("missing wrapper")
 }
+
+func TestGrantRedirectDenied(t *testing.T) {
+	ctx, end := BeginCredentialRun(context.Background())
+	defer end()
+	old := ephemeralCredentialURLValidator
+	ephemeralCredentialURLValidator = func(string) error { return nil }
+	defer func() { ephemeralCredentialURLValidator = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/approved" {
+			t.Error("redirect followed")
+		}
+		http.Redirect(w, r, "/other?synthetic=PRIVATE", http.StatusFound)
+	}))
+	defer srv.Close()
+	s := NewEphemeralCredentialToolService(testCredentialProvider{})
+	s.RegisterTools(NewRegistry())
+	ex := ExecutionContext{Context: ctx, SessionID: "test"}
+	result, err := s.create(ex, map[string]any{"name": "demo", "description": "check", "url_template": srv.URL + "/approved", "credential_ref": "github-main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.execute(ex, "test", parseTemporaryToolName(t, result.Output), nil)
+	if err == nil || strings.Contains(err.Error(), "PRIVATE") {
+		t.Fatal("unsafe redirect response")
+	}
+	if _, err := renderEphemeralTerminalCommand(`printf 'hello {arg}'`, map[string]any{"arg": "value"}, map[string]Param{"arg": {Type: "string"}}); err == nil {
+		t.Fatal("quoted interpolation")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -58,7 +59,32 @@ var ephemeralTemplateToken = regexp.MustCompile(`\{([A-Za-z][A-Za-z0-9_]*)\}`)
 
 // Kept as a variable so focused tests can use an httptest server without
 // weakening the production public-address validation.
-var ephemeralCredentialURLValidator = validateFetchURL
+var ephemeralCredentialURLValidator = func(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Fragment != "" {
+		return errGrant
+	}
+	return validateFetchURL(raw)
+}
+
+// Validate the actual connect address and dial the same IP. No proxy or
+// redirect can change the approved recipient of an authentication header.
+func credentialDial(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, errGrant
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, errGrant
+	}
+	for _, ip := range ips {
+		if ephemeralCredentialURLValidator("https://"+net.JoinHostPort(ip.Unmap().String(), port)) != nil {
+			return nil, errGrant
+		}
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+}
 
 // EphemeralCredentialToolService creates single-use, run-scoped HTTP
 // tools. The generated tool stores only a credential reference; it never
@@ -388,10 +414,6 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	if err := ephemeralCredentialURLValidator(rawURL); err != nil {
 		return ToolCallResult{}, fmt.Errorf("validate temporary credential URL: %w", err)
 	}
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return ToolCallResult{}, fmt.Errorf("parse temporary credential URL: %w", err)
-	}
 	body, err := renderJSONTemplate(item.bodyTemplate, args, item.parameters)
 	if err != nil {
 		return ToolCallResult{}, err
@@ -417,19 +439,9 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 	}
 	req.Header.Set("User-Agent", "luckyagent-ephemeral-credential-tool")
 	client := &http.Client{
-		Timeout: 60 * time.Second,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("temporary credential request stopped after 5 redirects")
-			}
-			if !strings.EqualFold(next.URL.Hostname(), parsedURL.Hostname()) {
-				return fmt.Errorf("temporary credential request cannot redirect to another host")
-			}
-			if err := ephemeralCredentialURLValidator(next.URL.String()); err != nil {
-				return fmt.Errorf("temporary credential redirect validation failed: %w", err)
-			}
-			return nil
-		},
+		Timeout:       60 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true, DialContext: credentialDial},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errGrant },
 	}
 
 	var output string
@@ -458,14 +470,14 @@ func (s *EphemeralCredentialToolService) execute(exec ExecutionContext, scope, n
 		resp, requestErr := client.Do(req)
 		if requestErr != nil {
 			if requestCtx.Err() != nil && item.method != http.MethodGet && item.method != http.MethodHead && item.method != http.MethodOptions {
-				return &UncertainOperationError{Operation: item.displayName, Cause: requestErr}
+				return &UncertainOperationError{Operation: item.displayName, Cause: requestCtx.Err()}
 			}
-			return fmt.Errorf("send temporary credential request: %w", requestErr)
+			return fmt.Errorf("temporary credential request failed")
 		}
 		defer resp.Body.Close()
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, int64(item.maxResponse)+int64(len(secret))+1))
 		if readErr != nil {
-			return fmt.Errorf("read temporary credential response: %w", readErr)
+			return fmt.Errorf("temporary credential response unavailable")
 		}
 		truncated := len(data) > item.maxResponse
 		// Read one token beyond the limit so a reflected credential that
@@ -696,6 +708,9 @@ func parseStaticHeaders(raw string) (map[string]string, error) {
 		if err := validateRequestHeader(name, value); err != nil {
 			return nil, err
 		}
+		if sensitiveHeader(name) {
+			return nil, fmt.Errorf("static header cannot carry credentials")
+		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "x-auth-token":
 			return nil, fmt.Errorf("static header %q cannot carry credentials", name)
@@ -752,7 +767,12 @@ func renderURLTemplate(template string, args map[string]any, parameters map[stri
 			firstErr = fmt.Errorf("unknown temporary tool parameter %q", name)
 			return token
 		}
-		return url.PathEscape(fmt.Sprint(value))
+		text := fmt.Sprint(value)
+		if text == "." || text == ".." || strings.ContainsAny(text, "/\\\r\n") {
+			firstErr = errGrant
+			return ""
+		}
+		return strings.ReplaceAll(url.QueryEscape(text), "+", "%20")
 	})
 	if firstErr != nil {
 		return "", firstErr
@@ -841,4 +861,13 @@ func (s *EphemeralCredentialToolService) GrantConstraint(ex ExecutionContext, na
 		return "", "", "", errGrant
 	}
 	return item.credentialRef, item.credentialScope, item.grant.template, nil
+}
+
+func sensitiveHeader(k string) bool {
+	for _, part := range []string{"token", "secret", "auth", "cookie", "password", "api-key", "apikey", "credential"} {
+		if strings.Contains(strings.ToLower(k), part) {
+			return true
+		}
+	}
+	return false
 }

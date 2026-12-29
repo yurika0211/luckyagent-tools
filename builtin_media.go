@@ -90,7 +90,11 @@ func ImageAnalyzeTool(processor *multimodal.Processor, defaultProvider string) *
 				Required:    false,
 			},
 		},
-		Handler: handleImageAnalyze(processor, defaultProvider),
+		Handler: handleImageAnalyze(processor, defaultProvider, ExecutionContext{}),
+		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			out, err := handleImageAnalyze(processor, defaultProvider, exec)(args)
+			return ToolCallResult{Output: out}, err
+		},
 	}
 }
 
@@ -103,7 +107,7 @@ type imageAnalyzeOptions struct {
 	Format     string
 }
 
-func handleImageAnalyze(processor *multimodal.Processor, defaultProvider string) func(args map[string]any) (string, error) {
+func handleImageAnalyze(processor *multimodal.Processor, defaultProvider string, exec ExecutionContext) func(args map[string]any) (string, error) {
 	return func(args map[string]any) (string, error) {
 		if processor == nil {
 			return "", fmt.Errorf("image analysis is not configured")
@@ -113,7 +117,7 @@ func handleImageAnalyze(processor *multimodal.Processor, defaultProvider string)
 		if err != nil {
 			return "", err
 		}
-		input, err := buildImageAnalyzeInput(opts)
+		input, err := buildImageAnalyzeInput(exec, opts)
 		if err != nil {
 			return "", err
 		}
@@ -182,34 +186,13 @@ func parseImageAnalyzeOptions(args map[string]any) (imageAnalyzeOptions, error) 
 	return opts, nil
 }
 
-func buildImageAnalyzeInput(opts imageAnalyzeOptions) (*multimodal.Input, error) {
+func buildImageAnalyzeInput(exec ExecutionContext, opts imageAnalyzeOptions) (*multimodal.Input, error) {
 	mimeType := opts.MIMEType
 	modality := inferImageAnalyzeModality(opts.Path, mimeType)
 	var input *multimodal.Input
 	switch {
 	case opts.Path != "":
-		if err := validatePath(opts.Path); err != nil {
-			return nil, err
-		}
-		if mimeType == "" {
-			mimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(opts.Path)))
-		}
-		mimeType = normalizeMediaMIME(mimeType)
-		if mimeType == "" {
-			detected, err := detectFileMIME(opts.Path)
-			if err != nil {
-				return nil, err
-			}
-			mimeType = detected
-		}
-		modality = inferImageAnalyzeModality(opts.Path, mimeType)
-		if err := validateImageAnalyzeMIME(mimeType); err != nil {
-			return nil, err
-		}
-		if err := validateImageAnalyzeFileSize(opts.Path, mimeType); err != nil {
-			return nil, err
-		}
-		input = multimodal.NewInputFromPath(modality, opts.Path)
+		return localImageInput(exec, opts)
 	case opts.URL != "":
 		if err := validateFetchURL(opts.URL); err != nil {
 			return nil, fmt.Errorf("url validation failed: %w", err)
@@ -249,10 +232,6 @@ func buildImageAnalyzeInput(opts imageAnalyzeOptions) (*multimodal.Input, error)
 	if input.Metadata == nil {
 		input.Metadata = make(map[string]string)
 	}
-	if opts.Path != "" {
-		input.Metadata["file_path"] = opts.Path
-		input.Metadata["filename"] = filepath.Base(opts.Path)
-	}
 	if opts.URL != "" {
 		input.Metadata["url"] = opts.URL
 	}
@@ -271,17 +250,6 @@ func detectFileMIME(path string) (string, error) {
 		return "", fmt.Errorf("read image_analyze path: %w", err)
 	}
 	return normalizeMediaMIME(http.DetectContentType(buf[:n])), nil
-}
-
-func validateImageAnalyzeFileSize(path, mimeType string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat image_analyze path: %w", err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("image_analyze path is a directory: %s", path)
-	}
-	return validateImageAnalyzeBytesSize(info.Size(), mimeType)
 }
 
 func validateImageAnalyzeBytesSize(size int64, mimeType string) error {

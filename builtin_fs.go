@@ -446,7 +446,7 @@ func FileReadTool(policies ...FilesystemPolicy) *Tool {
 	policy := filesystemPolicyFromOptional(policies)
 	t := &Tool{
 		Name:        "file_read",
-		Description: "Read a local file when repository or document contents are the source of truth. Prefer this before guessing about code, config, notes, or generated artifacts.",
+		Description: "Read a local text file. Use image for pictures and document_read for PDFs or Office files. Keep the exact path supplied by the user or host.",
 		Category:    CatBuiltin,
 		Source:      "builtin",
 		Permission:  PermAuto,
@@ -471,7 +471,7 @@ func handleFileRead(args map[string]any) (string, error) {
 }
 
 func handleFileReadWithPolicy(args map[string]any, policy FilesystemPolicy) (string, error) {
-	path, err := resolveReadPathArg(args, "path", policy)
+	path, err := resolveLocalRead(args, policy)
 	if err != nil {
 		return "", err
 	}
@@ -486,27 +486,22 @@ func parseFileReadRange(args map[string]any) (offset, limit int) {
 }
 
 func readTextFileRange(path string, offset, limit int) (string, error) {
-	file, err := os.Open(path)
+	file, info, err := openLocalRead(path)
 	if err != nil {
-		return "", filesystemPathError("open file", path, err)
+		return "", err
 	}
 	defer file.Close()
-
-	info, err := file.Stat()
+	_, kind, err := readHeader(file)
 	if err != nil {
-		return "", filesystemPathError("stat file", path, err)
-	}
-	if info.IsDir() {
-		return "", fmt.Errorf("file_read expects a file, got directory: %s", path)
-	}
-	if binary, err := fileLooksBinary(file); err != nil {
 		return "", err
-	} else if binary {
-		return "", fmt.Errorf("file appears to be binary; use document_read or a media-specific tool instead: %s", path)
 	}
-
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("seek file: %w", err)
+	switch {
+	case strings.HasPrefix(kind, "image/"):
+		return "", imageRoute(path, kind, info)
+	case kind == "application/pdf":
+		return "", fmt.Errorf("resource_type=application/pdf. Use document_read with the same path.")
+	case kind != "text/plain":
+		return "", fmt.Errorf("file appears to be binary. Use document_read for Office documents or a matching media tool.")
 	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("File: %s\n", path))
@@ -544,22 +539,6 @@ func readTextFileRange(path string, offset, limit int) (string, error) {
 		b.WriteString(fmt.Sprintf("... truncated; use offset=%d to continue\n", offset+shown))
 	}
 	return b.String(), nil
-}
-
-func fileLooksBinary(file *os.File) (bool, error) {
-	buf := make([]byte, binarySniffBytes)
-	n, err := file.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false, fmt.Errorf("read file header: %w", err)
-	}
-	buf = buf[:n]
-	if len(buf) == 0 {
-		return false, nil
-	}
-	if bytes.IndexByte(buf, 0) >= 0 {
-		return true, nil
-	}
-	return !utf8.Valid(buf), nil
 }
 
 func trimLineEnding(line string) string {

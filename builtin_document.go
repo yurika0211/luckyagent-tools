@@ -25,7 +25,7 @@ func DocumentReadTool(policies ...FilesystemPolicy) *Tool {
 	policy := filesystemPolicyFromOptional(policies)
 	t := &Tool{
 		Name:         "document_read",
-		Description:  "Extract readable text from local document files such as PDF, DOCX, and PPTX. Use this instead of file_read for Office documents or PDFs.",
+		Description:  "Extract readable text from local document files such as PDF, DOCX, and PPTX. Use image for pictures and file_read for plain text.",
 		Category:     CatBuiltin,
 		Source:       "builtin",
 		Permission:   PermAuto,
@@ -64,16 +64,16 @@ func handleDocumentRead(args map[string]any) (string, error) {
 }
 
 func handleDocumentReadWithPolicy(args map[string]any, policy FilesystemPolicy) (string, error) {
-	path, err := resolveReadPathArg(args, "path", policy)
+	path, err := resolveLocalRead(args, policy)
 	if err != nil {
 		return "", err
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("stat document: %w", err)
+		return "", localReadError(err)
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("document_read expects a file, got directory: %s", path)
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("document_read expects a regular file")
 	}
 	if info.Size() > maxDocumentReadBytes {
 		return "", fmt.Errorf("document is too large (%d bytes, max %d)", info.Size(), maxDocumentReadBytes)
@@ -125,29 +125,28 @@ func detectDocumentFormat(path string) (string, error) {
 		return "", fmt.Errorf("legacy .ppt files are not supported; convert to .pptx first: %s", path)
 	}
 
-	f, err := os.Open(path)
+	f, info, err := openLocalRead(path)
 	if err != nil {
-		return "", fmt.Errorf("open document: %w", err)
+		return "", err
 	}
-	header := make([]byte, 8)
-	n, readErr := f.Read(header)
-	if closeErr := f.Close(); closeErr != nil && readErr == nil {
-		readErr = closeErr
+	defer f.Close()
+	header, kind, err := readHeader(f)
+	if err != nil {
+		return "", err
 	}
-	if readErr != nil && readErr != io.EOF {
-		return "", fmt.Errorf("read document header: %w", readErr)
-	}
-	header = header[:n]
-	if bytes.HasPrefix(header, []byte("%PDF-")) {
+	switch {
+	case strings.HasPrefix(kind, "image/"):
+		return "", imageRoute(path, kind, info)
+	case kind == "application/pdf":
 		return "pdf", nil
 	}
 	if bytes.HasPrefix(header, []byte("PK\x03\x04")) || bytes.HasPrefix(header, []byte("PK\x05\x06")) || bytes.HasPrefix(header, []byte("PK\x07\x08")) {
 		return detectOfficeZipFormat(path)
 	}
-	if ext == "" {
-		return "", fmt.Errorf("unsupported document format with no extension; supported formats: .pdf, .docx, .pptx")
+	if kind == "text/plain" {
+		return "", fmt.Errorf("resource_type=text/plain. Use file_read with the same path.")
 	}
-	return "", fmt.Errorf("unsupported or mismatched document format %q; supported formats: .pdf, .docx, .pptx", ext)
+	return "", fmt.Errorf("unsupported or mismatched document format. Supported formats include .pdf, .docx and .pptx.")
 }
 
 func detectOfficeZipFormat(path string) (string, error) {

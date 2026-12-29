@@ -27,6 +27,7 @@ type Resolution struct {
 }
 
 type Request struct {
+	Principal                                                  string `json:"-"`
 	ID, Kind, SessionID, Tool, Action, Reason, Prompt, Summary string
 	Args                                                       map[string]any
 }
@@ -170,6 +171,9 @@ func (g *Gate) ResolveText(sessionID, text string) (Pending, bool, error) {
 }
 
 func (g *Gate) Resolve(id, decision, input string) (Pending, error) {
+	return g.ResolveFor("", id, decision, input)
+}
+func (g *Gate) ResolveFor(principal, id, decision, input string) (Pending, error) {
 	if g == nil {
 		return Pending{}, fmt.Errorf("hitl gate is unavailable")
 	}
@@ -181,7 +185,7 @@ func (g *Gate) Resolve(id, decision, input string) (Pending, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	p, ok := g.pending[id]
-	if !ok {
+	if !ok || (p.view.Principal != "" && p.view.Principal != principal) {
 		return Pending{}, fmt.Errorf("approval %q is not pending", id)
 	}
 	select {

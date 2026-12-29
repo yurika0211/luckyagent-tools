@@ -11,6 +11,8 @@ import (
 )
 
 func TestEphemeralCredentialToolInjectsAndRedactsSecret(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	provider := testCredentialProvider{}
 
 	var gotAuthorization string
@@ -27,7 +29,7 @@ func TestEphemeralCredentialToolInjectsAndRedactsSecret(t *testing.T) {
 	service := NewEphemeralCredentialToolService(provider)
 	registry := NewRegistry()
 	service.RegisterTools(registry)
-	created, err := service.create(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	created, err := service.create(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"credential_ref": "github-main",
 		"name":           "get-user",
 		"description":    "Read the current user",
@@ -46,7 +48,7 @@ func TestEphemeralCredentialToolInjectsAndRedactsSecret(t *testing.T) {
 		t.Fatalf("generated tool %q was not registered", name)
 	}
 
-	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, nil)
+	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-a"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,16 +61,18 @@ func TestEphemeralCredentialToolInjectsAndRedactsSecret(t *testing.T) {
 	if !strings.Contains(result.Output, "[REDACTED_CREDENTIAL]") {
 		t.Fatalf("tool result was not redacted: %s", result.Output)
 	}
-	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{"token": "should-not-be-passed"}); err == nil {
+	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{"token": "should-not-be-passed"}); err == nil {
 		t.Fatal("temporary tool accepted a secret-shaped argument")
 	}
 
-	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-b"}, nil); err == nil {
+	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-b"}, nil); err == nil {
 		t.Fatal("temporary tool was callable from another session")
 	}
 }
 
 func TestEphemeralCredentialToolSendsIdempotencyKeyForWrites(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	provider := testCredentialProvider{}
 	var gotKey string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +88,7 @@ func TestEphemeralCredentialToolSendsIdempotencyKeyForWrites(t *testing.T) {
 	service := NewEphemeralCredentialToolService(provider)
 	registry := NewRegistry()
 	service.RegisterTools(registry)
-	created, err := service.create(ExecutionContext{Context: context.Background(), SessionID: "session-write"}, map[string]any{
+	created, err := service.create(ExecutionContext{Context: run, SessionID: "session-write"}, map[string]any{
 		"credential_ref": "github-main", "name": "create", "description": "Create a resource",
 		"method": "POST", "url_template": server.URL + "/resource", "idempotency_key": "operation-123",
 	})
@@ -99,7 +103,7 @@ func TestEphemeralCredentialToolSendsIdempotencyKeyForWrites(t *testing.T) {
 	if !ok {
 		t.Fatal("generated tool missing")
 	}
-	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-write"}, nil); err != nil {
+	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-write"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if gotKey != "operation-123" {
@@ -118,10 +122,12 @@ func TestUncertainOperationErrorRequiresVerification(t *testing.T) {
 }
 
 func TestEphemeralCredentialToolExpiresAndRevokes(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	service := NewEphemeralCredentialToolService(testCredentialProvider{})
 	registry := NewRegistry()
 	service.RegisterTools(registry)
-	created, err := service.create(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	created, err := service.create(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"credential_ref": "ref-1",
 		"name":           "temporary",
 		"description":    "Temporary read",
@@ -142,7 +148,7 @@ func TestEphemeralCredentialToolExpiresAndRevokes(t *testing.T) {
 		t.Fatalf("expired temporary tool %q still registered", name)
 	}
 
-	created, err = service.create(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	created, err = service.create(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"credential_ref": "ref-1",
 		"name":           "temporary-2",
 		"description":    "Temporary read",
@@ -191,10 +197,12 @@ func (recipeProvider) FindRecipe(ctx context.Context, session, q, scope string) 
 	return "calendar-read", ctx.Err()
 }
 func TestCredentialRecipeSeparateSessionApproval(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	svc := NewEphemeralCredentialToolService(recipeProvider{})
 	svc.RegisterTools(NewRegistry())
 	args := map[string]any{"search_service": "calendar"}
-	exec := ExecutionContext{Context: context.Background(), SessionID: "second"}
+	exec := ExecutionContext{Context: run, SessionID: "second"}
 	if svc.factoryTool().Permission != PermApprove {
 		t.Fatal("missing gate")
 	}
@@ -219,6 +227,8 @@ func TestCredentialRecipeSeparateSessionApproval(t *testing.T) {
 }
 
 func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	old := ephemeralCredentialURLValidator
 	ephemeralCredentialURLValidator = func(string) error { return nil }
 	defer func() { ephemeralCredentialURLValidator = old }()
@@ -230,7 +240,7 @@ func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
 	svc := NewEphemeralCredentialToolService(testCredentialProvider{})
 	registry := NewRegistry()
 	svc.RegisterTools(registry)
-	exec := ExecutionContext{Context: context.Background(), SessionID: "one"}
+	exec := ExecutionContext{Context: run, SessionID: "one"}
 	_, err := svc.create(exec, map[string]any{"credential_ref": "github-main", "name": "read", "description": "read", "url_template": srv.URL, "max_response_bytes": 1024})
 	if err != nil {
 		t.Fatal(err)
@@ -243,4 +253,33 @@ func TestCredentialTruncationCannotRevealPrefix(t *testing.T) {
 		return
 	}
 	t.Fatal("missing wrapper")
+}
+
+func TestGrantRedirectDenied(t *testing.T) {
+	ctx, end := BeginCredentialRun(context.Background())
+	defer end()
+	old := ephemeralCredentialURLValidator
+	ephemeralCredentialURLValidator = func(string) error { return nil }
+	defer func() { ephemeralCredentialURLValidator = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/approved" {
+			t.Error("redirect followed")
+		}
+		http.Redirect(w, r, "/other?synthetic=PRIVATE", http.StatusFound)
+	}))
+	defer srv.Close()
+	s := NewEphemeralCredentialToolService(testCredentialProvider{})
+	s.RegisterTools(NewRegistry())
+	ex := ExecutionContext{Context: ctx, SessionID: "test"}
+	result, err := s.create(ex, map[string]any{"name": "demo", "description": "check", "url_template": srv.URL + "/approved", "credential_ref": "github-main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.execute(ex, "test", parseTemporaryToolName(t, result.Output), nil)
+	if err == nil || strings.Contains(err.Error(), "PRIVATE") {
+		t.Fatal("unsafe redirect response")
+	}
+	if _, err := renderEphemeralTerminalCommand(`printf 'hello {arg}'`, map[string]any{"arg": "value"}, map[string]Param{"arg": {Type: "string"}}); err == nil {
+		t.Fatal("quoted interpolation")
+	}
 }

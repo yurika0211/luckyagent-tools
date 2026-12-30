@@ -96,3 +96,66 @@ func TestOtherSandboxIsNotStopped(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+func TestSandboxPreCancelledNeverDispatches(t *testing.T) {
+	for _, name := range []string{"cancel", "deadline"} {
+		t.Run(name, func(t *testing.T) {
+			reg := NewRegistry()
+			entered := make(chan struct{}, 1)
+			reg.Register(&Tool{Name: "probe", Enabled: true, Handler: func(map[string]any) (string, error) {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				return "unexpected result", nil
+			}})
+			sb := NewSkillSandbox(reg, DefaultSandboxConfig())
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if name == "deadline" {
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			cancel()
+			for i := 0; i < 64; i++ {
+				out, err := sb.ExecuteWithContext(ctx, "probe", nil)
+				se, ok := err.(*SandboxError)
+				if out != "" || !ok || !se.Timeout {
+					t.Fatalf("cancelled invocation returned output or wrong error: %q %v", out, err)
+				}
+			}
+			select {
+			case <-entered:
+				t.Fatal("handler ran for a pre-cancelled request")
+			case <-time.After(20 * time.Millisecond):
+			}
+			if out, err := sb.ExecuteWithContext(context.Background(), "probe", nil); err != nil || out != "unexpected result" {
+				t.Fatalf("fresh call failed: %q %v", out, err)
+			}
+		})
+	}
+}
+
+func TestSandboxCancelBeforeHandlerReturns(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		reg := NewRegistry()
+		reg.Register(&Tool{Name: "probe", Enabled: true, Handler: func(map[string]any) (string, error) {
+			cancel()
+			return "late result", nil
+		}})
+		sb := NewSkillSandbox(reg, DefaultSandboxConfig())
+		out, err := sb.ExecuteWithContext(ctx, "probe", nil)
+		cancel()
+		se, ok := err.(*SandboxError)
+		if out != "" || !ok || !se.Timeout {
+			t.Fatalf("cancelled completion: %q %v", out, err)
+		}
+		for _, entry := range sb.AuditLog() {
+			if entry.Success {
+				t.Fatal("cancelled completion recorded as success")
+			}
+		}
+	}
+}

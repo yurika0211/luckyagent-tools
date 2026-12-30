@@ -60,6 +60,8 @@ type Job struct {
 	// claimedSlots records scheduled_at values already claimed for this job.
 	// The key is the planned time, not the time the worker noticed it.
 	claimedSlots map[int64]struct{}
+	// A pause/resume can change Status while the callback still owns its slot.
+	executing bool
 }
 
 // RunRecord 单次执行记录
@@ -507,7 +509,7 @@ func (e *Engine) run() {
 // tick 每分钟检查一次
 func (e *Engine) tick(now time.Time) {
 	type scheduledJob struct {
-		id      string
+		job     *Job
 		status  JobStatus
 		nextRun time.Time
 	}
@@ -516,25 +518,25 @@ func (e *Engine) tick(now time.Time) {
 	jobs := make([]scheduledJob, 0, len(e.jobs))
 	for _, job := range e.jobs {
 		jobs = append(jobs, scheduledJob{
-			id:      job.ID,
+			job:     job,
 			status:  job.Status,
 			nextRun: job.NextRun,
 		})
 	}
 	e.mu.RUnlock()
 
-	for _, job := range jobs {
-		if job.status == StatusPaused || job.status == StatusRunning {
+	for _, due := range jobs {
+		if due.status == StatusPaused || due.status == StatusRunning {
 			continue
 		}
 
-		if job.nextRun.IsZero() {
+		if due.nextRun.IsZero() {
 			continue
 		}
 
 		// 检查是否到执行时间（允许1分钟误差）
-		if !now.Before(job.nextRun) {
-			e.executeJob(job.id, now)
+		if !now.Before(due.nextRun) {
+			e.executeJob(due.job, due.nextRun, now)
 		}
 	}
 }
@@ -548,8 +550,11 @@ func (e *Engine) claimSlot(jobID string) (scheduledAt time.Time, ok bool) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	job, exists := e.jobs[jobID]
-	if !exists || job.Status == StatusRunning || job.Status == StatusPaused || job.NextRun.IsZero() {
+	return claimSlotLocked(e.jobs[jobID])
+}
+
+func claimSlotLocked(job *Job) (scheduledAt time.Time, ok bool) {
+	if job == nil || job.executing || job.Status == StatusRunning || job.Status == StatusPaused || job.NextRun.IsZero() {
 		return time.Time{}, false
 	}
 	slot := job.NextRun.UnixNano()
@@ -567,22 +572,23 @@ func (e *Engine) claimSlot(jobID string) (scheduledAt time.Time, ok bool) {
 }
 
 // executeJob 执行任务
-func (e *Engine) executeJob(jobID string, now time.Time) {
-	scheduledAt, claimed := e.claimSlot(jobID)
+func (e *Engine) executeJob(job *Job, planned, now time.Time) {
+	// An ID can be reused while another callback is running. The pointer
+	// identifies the registration; the timestamp identifies its due slot.
+	e.mu.Lock()
+	jobID := job.ID
+	if e.jobs[jobID] != job || !job.NextRun.Equal(planned) || now.Before(planned) {
+		e.mu.Unlock()
+		return
+	}
+	scheduledAt, claimed := claimSlotLocked(job)
 	if !claimed {
+		e.mu.Unlock()
 		return
 	}
-	e.mu.RLock()
-	job, exists := e.jobs[jobID]
-	if !exists {
-		e.mu.RUnlock()
-		return
-	}
-	jobName := job.Name
-	jobMeta := job.Metadata
-	task := job.Task
-	e.mu.RUnlock()
-	_ = now
+	job.executing = true
+	jobName, jobMeta, task := job.Name, job.Metadata, job.Task
+	e.mu.Unlock()
 
 	e.emit(Event{Type: EventJobStarted, JobID: jobID, JobName: jobName, Time: now, ScheduledAt: scheduledAt, Metadata: jobMeta})
 
@@ -592,34 +598,40 @@ func (e *Engine) executeJob(jobID string, now time.Time) {
 	finishedAt := time.Now()
 
 	e.mu.Lock()
-	job, exists = e.jobs[jobID]
-	if !exists {
+	if e.jobs[jobID] != job {
 		e.mu.Unlock()
 		return
 	}
+	job.executing = false
 	job.RunCount++
 	record := RunRecord{
 		RunAt:    scheduledAt,
 		Duration: finishedAt.Sub(startedAt),
 	}
 	if err != nil {
-		job.Status = StatusFailed
 		job.ErrorCount++
 		job.LastError = err.Error()
 		record.Status = "error"
 		record.Error = err.Error()
 	} else {
-		if job.NextRun.IsZero() && job.DeleteAfterRun {
-			job.Status = StatusDone
-		} else {
-			job.Status = StatusIdle
-		}
 		job.LastError = ""
 		record.Status = "ok"
 	}
-	job.NextRun = job.Schedule.Next(finishedAt)
-	if job.NextRun.IsZero() && err == nil {
-		job.Status = StatusDone
+	// Only a still-running registration accepts the automatic schedule and
+	// status transitions. Pause and Resume decisions belong to the caller.
+	automatic := job.Status == StatusRunning
+	if automatic || job.Status == StatusPaused {
+		job.NextRun = job.Schedule.Next(finishedAt)
+	}
+	if automatic {
+		switch {
+		case err != nil:
+			job.Status = StatusFailed
+		case job.NextRun.IsZero():
+			job.Status = StatusDone
+		default:
+			job.Status = StatusIdle
+		}
 	}
 	job.RunHistory = append(job.RunHistory, record)
 	if len(job.RunHistory) > maxRunHistory {
@@ -637,7 +649,7 @@ func (e *Engine) executeJob(jobID string, now time.Time) {
 		}
 	}
 	job.UpdatedAt = finishedAt
-	if job.DeleteAfterRun && job.NextRun.IsZero() {
+	if automatic && job.DeleteAfterRun && job.NextRun.IsZero() {
 		delete(e.jobs, jobID)
 	}
 	e.notifyWakeLocked()
@@ -657,7 +669,7 @@ func (e *Engine) nextWake() time.Time {
 
 	var next time.Time
 	for _, job := range e.jobs {
-		if job.Status == StatusPaused || job.Status == StatusRunning || job.NextRun.IsZero() {
+		if job.executing || job.Status == StatusPaused || job.Status == StatusRunning || job.NextRun.IsZero() {
 			continue
 		}
 		if next.IsZero() || job.NextRun.Before(next) {

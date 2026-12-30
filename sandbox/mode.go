@@ -78,6 +78,9 @@ func NewManager(home string) (*Manager, error) {
 	if home == "" {
 		return nil, errors.New("sandbox home is required")
 	}
+	if pinned := privateHome.Load(); pinned != nil && pinned.runtimeHome != filepath.Clean(home) {
+		return nil, ErrStorage
+	}
 	path := filepath.Join(home, "runtime", "security_mode.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create sandbox runtime directory: %w", err)
@@ -186,6 +189,9 @@ type Snapshot struct {
 	Root         string
 
 	cleanupOnce sync.Once
+	cleanupMu   sync.Mutex
+	closing     bool
+	processes   int
 }
 
 type snapshotContextKey struct{}
@@ -209,7 +215,37 @@ func (s *Snapshot) Close() {
 	if s == nil || s.Mode != ModeIso || s.Root == "" {
 		return
 	}
-	s.cleanupOnce.Do(func() { _ = os.RemoveAll(s.Root) })
+	s.cleanupMu.Lock()
+	s.closing = true
+	idle := s.processes == 0
+	s.cleanupMu.Unlock()
+	if idle {
+		s.cleanupOnce.Do(func() { _ = os.RemoveAll(s.Root) })
+	}
+}
+
+// RetainProcess keeps an isolated workspace alive after a turn returns.
+// Call the release function on launch failure or when the child is reaped.
+// This never changes how Command constructs or authorizes a process.
+func (s *Snapshot) RetainProcess() (func(), error) {
+	if !s.Isolated() {
+		return func() {}, nil
+	}
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	if s.closing {
+		return nil, errors.New("isolated workspace is closed")
+	}
+	s.processes++
+	return sync.OnceFunc(func() {
+		s.cleanupMu.Lock()
+		s.processes--
+		cleanup := s.closing && s.processes == 0
+		s.cleanupMu.Unlock()
+		if cleanup {
+			s.Close()
+		}
+	}), nil
 }
 
 func (s *Snapshot) Isolated() bool { return s != nil && s.Mode == ModeIso }
@@ -315,6 +351,9 @@ func PrepareWithLimits(mode Mode, root string, limits CopyLimits) (*Snapshot, er
 	}
 	if mode == ModeDev {
 		return &Snapshot{Mode: ModeDev, OriginalRoot: root, Root: root}, nil
+	}
+	if err := checkWorkspace(root); err != nil {
+		return nil, err
 	}
 	info, err := os.Stat(root)
 	if err != nil {
@@ -498,17 +537,23 @@ func (s *Snapshot) command(ctx context.Context, command, workdir string, env map
 		ctx = context.Background()
 	}
 	if s == nil || s.Mode == ModeDev {
-		cmd := exec.CommandContext(ctx, "sh", "-c", command)
+		cmd, err := HostCommand(ctx, "sh", "-c", command)
+		if err != nil {
+			return nil, err
+		}
 		if workdir != "" {
 			cmd.Dir = workdir
 		}
 		if ephemeral {
-			cmd.Env = append(os.Environ(), envPairs(env)...)
+			cmd.Env = append(cmd.Environ(), envPairs(env)...)
 		}
 		return cmd, nil
 	}
 	if runtime.GOOS == "windows" {
 		return nil, errors.New("restricted sandbox requires bubblewrap on a Linux host")
+	}
+	if err := checkWorkspace(s.Root); err != nil {
+		return nil, err
 	}
 	if err := requireProbe(s); err != nil {
 		return nil, err

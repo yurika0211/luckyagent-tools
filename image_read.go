@@ -27,16 +27,19 @@ func ImageTool(processor *multimodal.Processor, defaultProvider string, generato
 			"action": {Type: "string", Description: "Action: read, analyze, or generate.", Required: true},
 		}, analyze.Parameters, read.Parameters, generate.Parameters),
 		Handler: func(args map[string]any) (string, error) {
-			result, err := dispatchImage(args, analyze, read, generate)
+			result, err := dispatchImage(ExecutionContext{}, args, analyze, read, generate)
 			return result.Output, err
 		},
 		DetailedHandler: func(args map[string]any) (ToolCallResult, error) {
-			return dispatchImage(args, analyze, read, generate)
+			return dispatchImage(ExecutionContext{}, args, analyze, read, generate)
+		},
+		ContextDetailedHandler: func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
+			return dispatchImage(exec, args, analyze, read, generate)
 		},
 	}
 }
 
-func dispatchImage(args map[string]any, analyze, read, generate *Tool) (ToolCallResult, error) {
+func dispatchImage(exec ExecutionContext, args map[string]any, analyze, read, generate *Tool) (ToolCallResult, error) {
 	var selected *Tool
 	switch toolAction(args) {
 	case "analyze":
@@ -47,6 +50,9 @@ func dispatchImage(args map[string]any, analyze, read, generate *Tool) (ToolCall
 		selected = generate
 	default:
 		return ToolCallResult{}, fmt.Errorf("invalid image action %q (use read, analyze, or generate)", args["action"])
+	}
+	if selected.ContextDetailedHandler != nil {
+		return selected.ContextDetailedHandler(exec, args)
 	}
 	if selected.DetailedHandler != nil {
 		return selected.DetailedHandler(args)
@@ -67,11 +73,14 @@ func ImageReadTool() *Tool {
 		return "", fmt.Errorf("image_read requires structured tool result support")
 	}
 	t.DetailedHandler = func(args map[string]any) (ToolCallResult, error) {
+		return t.ContextDetailedHandler(ExecutionContext{}, args)
+	}
+	t.ContextDetailedHandler = func(exec ExecutionContext, args map[string]any) (ToolCallResult, error) {
 		opts, err := parseImageAnalyzeOptions(args)
 		if err != nil {
 			return ToolCallResult{}, err
 		}
-		input, err := buildImageAnalyzeInput(opts)
+		input, err := buildImageAnalyzeInput(exec, opts)
 		if err != nil {
 			return ToolCallResult{}, err
 		}

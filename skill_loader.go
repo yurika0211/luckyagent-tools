@@ -5,12 +5,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/luckyagent-tools/sandbox"
 )
 
 const (
@@ -324,7 +325,10 @@ func (sl *SkillLoader) inspectCLICommands(scriptPath string, prefix []string) ([
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, baseCmd[0], baseCmd[1:]...)
+	cmd, err := sandbox.HostCommand(ctx, baseCmd...)
+	if err != nil {
+		return nil, err
+	}
 	// Without WaitDelay, a --help that forks a child holding the stdout pipe keeps
 	// CombinedOutput blocked well past the deadline — killing the direct child is
 	// not enough. Same reasoning as internal/hook/external.go.
@@ -684,7 +688,10 @@ func executeScriptContext(ctx context.Context, scriptPath string, args map[strin
 	if err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, baseCmd[0], baseCmd[1:]...)
+	cmd, err := sandbox.HostCommand(ctx, baseCmd...)
+	if err != nil {
+		return "", err
+	}
 
 	// 将 args 序列化为环境变量
 	for k, v := range args {
@@ -710,7 +717,10 @@ func executeScriptWithCommandContext(ctx context.Context, scriptPath string, com
 	if rawArgs, ok := args["args"].(string); ok && strings.TrimSpace(rawArgs) != "" {
 		baseCmd = append(baseCmd, strings.Fields(rawArgs)...)
 	}
-	cmd := exec.CommandContext(ctx, baseCmd[0], baseCmd[1:]...)
+	cmd, err := sandbox.HostCommand(ctx, baseCmd...)
+	if err != nil {
+		return "", err
+	}
 	for k, v := range args {
 		cmd.Env = append(cmd.Environ(), fmt.Sprintf("SKILL_ARG_%s=%v", strings.ToUpper(k), v))
 	}

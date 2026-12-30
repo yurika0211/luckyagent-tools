@@ -424,19 +424,68 @@ func TestTaskStatusNotFound(t *testing.T) {
 
 func TestDelegateMaxConcurrent(t *testing.T) {
 	cfg := DefaultDelegateConfig()
-	cfg.MaxConcurrent = 1 // 只允许1个并发
+	cfg.MaxConcurrent = 1
 	dm := NewDelegateManager(cfg)
+	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	dm.SetAgentExecutor(func(ctx context.Context, description, contextStr string) (string, error) {
+		if description == "first" {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-release:
+			}
+		}
+		return "done", nil
+	})
 	r := NewRegistry()
 	r.Register(DelegateTaskTool(dm))
-
-	// 第一个任务
-	r.Call("delegate_task", map[string]any{
-		"description": "First task",
-	})
-
-	// 第二个任务应该被拒绝（第一个还在 running）
-	// 注意：由于 executeTask 很快完成，这个测试可能不稳定
-	// 在真实场景中，子代理任务会持续更长时间
+	submit := func(desc string) (string, error) { return r.Call("delegate_task", map[string]any{"description": desc}) }
+	wait := func(result string) {
+		t.Helper()
+		var created struct {
+			TaskID string `json:"task_id"`
+		}
+		if err := json.Unmarshal([]byte(result), &created); err != nil || created.TaskID == "" {
+			t.Fatalf("delegate result %q: %v", result, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		raw, err := dm.HandleWaitForTasks(ctx, map[string]any{"task_ids": []string{created.TaskID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply delegateruntime.WaitResponse
+		if err = json.Unmarshal([]byte(raw), &reply); err != nil || !reply.AllTerminal || reply.TimedOut || len(reply.Tasks) != 1 || reply.Tasks[0].Status != "completed" {
+			t.Fatalf("wait %q: %v", raw, err)
+		}
+	}
+	first, err := submit("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor never started")
+	}
+	if _, err := submit("second"); err == nil || !strings.Contains(err.Error(), "max concurrent") {
+		t.Fatalf("expected admission error, got %v", err)
+	}
+	close(release)
+	wait(first)
+	third, err := submit("third")
+	if err != nil {
+		t.Fatalf("slot not released: %v", err)
+	}
+	wait(third)
 }
 
 func TestDelegateCancelRunningTask(t *testing.T) {
@@ -476,7 +525,7 @@ func TestDelegateCancelRunningTask(t *testing.T) {
 	if err := json.Unmarshal([]byte(cancelResult), &cancelled); err != nil {
 		t.Fatalf("parse cancel response: %v", err)
 	}
-	if cancelled["status"] != "cancelled" {
+	if cancelled["status"] != "cancelled" && cancelled["status"] != "cancelling" {
 		t.Fatalf("expected cancelled response, got %#v", cancelled)
 	}
 

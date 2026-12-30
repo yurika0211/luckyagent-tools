@@ -60,9 +60,9 @@ func (e *BraveEngine) Name() string { return "brave" }
 
 func (e *BraveEngine) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
 	if e.APIKey == "" {
-		return nil, fmt.Errorf("brave: no API key")
+		return nil, fmt.Errorf("brave: no API key: %w", notConfigured)
 	}
-	return searchWithBrave(e.APIKey, e.Proxy, query, count)
+	return searchWithBrave(ctx, e.APIKey, e.Proxy, query, count)
 }
 
 // --- DDGSEngine ---
@@ -90,7 +90,7 @@ func NewDDGLiteEngine() *DDGLiteEngine { return &DDGLiteEngine{} }
 func (e *DDGLiteEngine) Name() string { return "ddg-lite" }
 
 func (e *DDGLiteEngine) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
-	return searchWithDDGLite(query, count)
+	return searchWithDDGLite(ctx, query, count)
 }
 
 // --- SearXNGEngine ---
@@ -113,9 +113,9 @@ func (e *SearXNGEngine) Name() string { return "searxng" }
 
 func (e *SearXNGEngine) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
 	if e.BaseURL == "" {
-		return nil, fmt.Errorf("searxng: no base URL")
+		return nil, fmt.Errorf("searxng: no base URL: %w", notConfigured)
 	}
-	return searchWithSearXNG(e.BaseURL, e.Proxy, query, count)
+	return searchWithSearXNG(ctx, e.BaseURL, e.Proxy, query, count)
 }
 
 // --- ExaEngine ---
@@ -137,9 +137,9 @@ func (e *ExaEngine) Name() string { return "exa" }
 
 func (e *ExaEngine) Search(ctx context.Context, query string, count int) ([]SearchResult, error) {
 	if e.APIKey == "" {
-		return nil, fmt.Errorf("exa: no API key")
+		return nil, fmt.Errorf("exa: no API key: %w", notConfigured)
 	}
-	return searchWithExa(e.APIKey, query, count)
+	return searchWithExa(ctx, e.APIKey, query, count)
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +393,7 @@ func fetchCacheKey(rawURL string, maxChars int) string {
 
 // DeepSearchResult is the result of a deep (multi-source) search.
 type DeepSearchResult struct {
+	Status  SearchStatus
 	Results []SearchResult
 	Sources []string // which sources were used
 	Errors  []string // per-source errors
@@ -406,6 +407,7 @@ type SearchAttempt struct {
 
 // QuickSearchResult contains quick search results plus engine diagnostics.
 type QuickSearchResult struct {
+	Status    SearchStatus
 	Results   []SearchResult
 	Source    string
 	Tried     []string
@@ -444,17 +446,18 @@ func DeepSearch(ctx context.Context, engines []SearchEngine, query string, count
 		close(ch)
 	}()
 
-	result := &DeepSearchResult{}
+	result := &DeepSearchResult{Status: SearchUnavailable}
 	for er := range ch {
-		if er.err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", er.engine, er.err))
+		rows, cause := checkResults(er.results, er.err)
+		result.Status.record(er.engine, cause, &result.Errors)
+		if cause != "" {
 			continue
 		}
 		result.Sources = append(result.Sources, er.engine)
-		for i := range er.results {
-			er.results[i].Source = er.engine
+		for i := range rows {
+			rows[i].Source = er.engine
 		}
-		result.Results = append(result.Results, er.results...)
+		result.Results = append(result.Results, rows...)
 	}
 
 	// Merge by URL, keeping multi-source annotation
@@ -696,7 +699,7 @@ func (m *Manager) QuickSearch(ctx context.Context, query string, count int) ([]S
 	if len(result.Results) > 0 {
 		return result.Results, nil
 	}
-	return nil, fmt.Errorf("all search engines failed for query: %s", query)
+	return nil, result.Status.Failure(result.Errors)
 }
 
 // QuickSearchDiagnostics performs a quick search and returns attempted engines
@@ -712,16 +715,17 @@ func (m *Manager) QuickSearchDiagnostics(ctx context.Context, query string, coun
 		if len(cached) > 0 {
 			source = cached[0].Source
 		}
-		return &QuickSearchResult{Results: cached, Source: source, FromCache: true}
+		return &QuickSearchResult{Status: SearchSuccess, Results: cached, Source: source, FromCache: true}
 	}
 
-	result := &QuickSearchResult{}
+	result := &QuickSearchResult{Status: SearchUnavailable}
 	// Try engines in order
 	for _, eng := range m.searchEngines {
 		name := eng.Name()
 		result.Tried = append(result.Tried, name)
-		results, err := eng.Search(ctx, query, count)
-		if err == nil && len(results) > 0 {
+		results, cause := checkResults(eng.Search(ctx, query, count))
+		result.Status.record(name, cause, &result.Errors)
+		if cause == "" {
 			for i := range results {
 				if strings.TrimSpace(results[i].Source) == "" {
 					results[i].Source = name
@@ -732,10 +736,8 @@ func (m *Manager) QuickSearchDiagnostics(ctx context.Context, query string, coun
 			result.Source = name
 			return result
 		}
-		if err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", name, err))
-		} else {
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: no results", name))
+		if ctx.Err() != nil {
+			break
 		}
 	}
 
@@ -749,7 +751,7 @@ func (m *Manager) DeepSearch(ctx context.Context, query string, count int) (*Dee
 	}
 	result := DeepSearch(ctx, m.searchEngines, query, count)
 	if len(result.Results) == 0 {
-		return result, fmt.Errorf("all search engines failed for query: %s", query)
+		return result, result.Status.Failure(result.Errors)
 	}
 	return result, nil
 }

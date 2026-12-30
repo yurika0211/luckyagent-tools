@@ -12,6 +12,22 @@ This batch addresses tools issues #23, #25 and #24. Runtime config uses the same
 | `web_fetch` | 30 seconds | 120 seconds | The `timeout` argument bounds the extraction/fallback chain. Incomplete responses return `status=partial`, `bytes_read`, available content and a non-nil error. A timeout without captured bytes returns `status=timeout`. |
 | `web_search` | 8 seconds | unchanged | Empty search results are not evidence of a timeout. |
 
+For `web_search`, quick and deep mode share the caller's deadline with an
+eight-second upper bound. The following outcomes apply to text and JSON.
+
+| JSON status | Gateway success | Meaning |
+| --- | --- | --- |
+| `success` | true | At least one usable HTTP(S) link, even if other engines failed. |
+| `filtered` | false | Engines returned entries but none had a usable link. |
+| `no_results` | false | At least one valid empty response and no result entries. |
+| `unavailable` | false | No engine provided a usable response. |
+
+Failure returns a non-nil error with per-engine codes, such as `http_429`,
+`timeout`, `challenge`, or `dependency_missing`. JSON includes `results: []`
+and `errors` and omits the query and follow-up fetch hint. A valid empty
+response from one engine can coexist with errors from others. Only usable
+results enter the cache or count as deep-search sources.
+
 Use `terminal` with `background=true` for long builds/tests. Background task
 polling does not kill a command when its wait ends. The foreground 900-second
 cap still clamps larger requests; it is not the default. `killed=true` means
@@ -147,3 +163,9 @@ Network regressions use local streaming HTTP/proxy servers and the real Curl
 engine. Filesystem regressions must create an external root outside the
 built-in home/tmp policy, then inspect actual file side effects; writing under
 `/tmp` alone does not prove that an explicit write root is connected.
+
+## Background terminal retention
+
+The existing limit of ten running processes is independent of completed-task history. The registry keeps at most 32 completed tasks with a combined 48 MiB budget for output buffer capacities, newest completion first. Entries older than one hour expire on the next registry operation. Expiration discards completed history only. An active reader that already has a task reference can finish. Unknown or expired task IDs return a lookup error.
+
+Each active combined stream keeps the latest 1 MiB in a circular buffer. Offsets remain absolute byte positions. A read behind the retained head starts at that head and reports truncation. The separate bounded stdout and stderr snapshots retain their original prefix semantics.

@@ -8,12 +8,14 @@ import (
 )
 
 func TestEphemeralCredentialTerminalInjectsAndRedactsSecret(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	provider := testCredentialProvider{}
 
 	service := NewEphemeralCredentialTerminalToolService(provider)
 	registry := NewRegistry()
 	service.RegisterTools(registry)
-	created, err := service.create(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	created, err := service.create(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"credential_ref":   "github-main",
 		"name":             "github-cli",
 		"description":      "Run the authenticated GitHub CLI",
@@ -32,7 +34,7 @@ func TestEphemeralCredentialTerminalInjectsAndRedactsSecret(t *testing.T) {
 		t.Fatalf("generated tool %q was not registered", name)
 	}
 
-	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a", Sandbox: authorizedDevSnapshot(t)}, map[string]any{
+	result, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-a", Sandbox: authorizedDevSnapshot(t)}, map[string]any{
 		"_cwd": "/tmp",
 		"_env": map[string]string{"TOKEN": "must-not-be-used"},
 	})
@@ -46,12 +48,12 @@ func TestEphemeralCredentialTerminalInjectsAndRedactsSecret(t *testing.T) {
 		t.Fatalf("terminal result was not redacted: %s", result.Output)
 	}
 
-	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"token": "should-not-be-passed",
 	}); err == nil {
 		t.Fatal("temporary terminal tool accepted a secret-shaped argument")
 	}
-	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: context.Background(), SessionID: "session-b"}, nil); err == nil {
+	if _, err := generated.ContextDetailedHandler(ExecutionContext{Context: run, SessionID: "session-b"}, nil); err == nil {
 		t.Fatal("temporary terminal tool was callable from another session")
 	}
 }
@@ -80,10 +82,12 @@ func TestEphemeralCredentialTerminalRendersShellQuotedParameters(t *testing.T) {
 }
 
 func TestEphemeralCredentialTerminalExpiresAndRevokes(t *testing.T) {
+	run, finish := BeginCredentialRun(context.Background())
+	defer finish()
 	service := NewEphemeralCredentialTerminalToolService(testCredentialProvider{})
 	registry := NewRegistry()
 	service.RegisterTools(registry)
-	created, err := service.create(ExecutionContext{Context: context.Background(), SessionID: "session-a"}, map[string]any{
+	created, err := service.create(ExecutionContext{Context: run, SessionID: "session-a"}, map[string]any{
 		"credential_ref":   "ref-1",
 		"name":             "temporary",
 		"description":      "Temporary command",

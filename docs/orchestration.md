@@ -35,3 +35,10 @@ go build ./...
 The repository split introduces no runtime configuration keys and preserves
 the existing task/queue storage formats. `subagent mode=autonomy_queue` retains
 its previous metadata-only behavior; background work uses `autonomy action=add`.
+
+## Cron callback ownership
+
+A scheduler tick binds a due time to the job registration it observed. A
+callback may finish after a pause and record its outcome. The pause or a new
+resume time survives completion. Removing and reusing an ID creates a separate
+registration, including its history and claimed slots.
